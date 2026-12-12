@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "python .cursor/hooks/block_deletes.py",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ],
+    "preToolUse": [
+      {
+        "matcher": "Delete",
+        "command": "python .cursor/hooks/block_deletes.py",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}

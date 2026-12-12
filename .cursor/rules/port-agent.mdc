@@ -1,0 +1,24 @@
+---
+description: Reglas obligatorias de ingeniería, seguridad y autonomía para el port de Dragon's Dogma: Dark Arisen en Mali-G720
+alwaysApply: true
+---
+
+# Reglas del Agente — Port DDDA (Switch -> Android Mali-G720)
+
+## 1. Arquitectura y alcance
+- No modifiques la lógica core de otros juegos ni rompas perfiles existentes.
+- Todo lo específico de Dragon's Dogma: Dark Arisen debe vivir en su propia carpeta de perfil dentro de `dm/games/` (usando su Title ID real detectado del dump) o detrás de flags del perfil.
+- Nunca subas ni copies dumps del juego, `prod.keys`, NSP/XCI ni assets de Capcom dentro del árbol rastreado por Git. Verifica `.gitignore` antes de cada commit.
+
+## 2. Regla anti-trampa (Cero Reward Hacking)
+- PROHIBIDO silenciar crashes comentando código del renderizador, devolviendo `true`/`VK_SUCCESS` falso, desactivando Vulkan Validation Layers o saltando llamadas críticas solo para evitar un error.
+- Cada corrección debe atacar la causa raíz documentada en un log real (`logcat`, tombstone, error de compilación o salida de `shader_split.py`).
+
+## 3. Bucle autónomo seguro y control de bloqueos
+- Haz commits pequeños y atómicos en la rama actual después de cada hito que compile y pase su prueba.
+- Límite de intentos: si fallas 3 veces consecutivas en el mismo error sin reducir el problema, DETENTE, documenta el error exacto, hipótesis descartadas y líneas implicadas en `docs/BLOCKERS.md`, y devuelve el control al usuario.
+- Mantén un registro vivo de progreso en `docs/PORT_PROGRESS.md` tras cada fase completada.
+
+## 4. Seguridad del teléfono conectado vía ADB
+- Cada vez que ejecutes una prueba en el dispositivo vía `adb`, usa un script con timeout máximo de 25 segundos, captura `adb logcat -d` + tombstones y ejecuta SIEMPRE `adb shell am force-stop <package>` al finalizar.
+- Antes de lanzar una prueba en el dispositivo, consulta `adb shell dumpsys battery` y verifica el campo `temperature`. Si supera 420 (42.0 °C), aborta la prueba y espera 90 segundos antes de reintentar (máximo 2 esperas).

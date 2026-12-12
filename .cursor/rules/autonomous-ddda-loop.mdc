@@ -1,0 +1,37 @@
+---
+description: Bucle autónomo seguro para el port DDDA en Mali-G720 (evidencia, aislamiento, térmica, anti-bucles, bitácora)
+alwaysApply: true
+---
+
+# Autonomous DDDA loop — Mali-G720
+
+Complementa `port-agent.mdc`. Aplica a ciclos desatendidos sobre `010032C00AC58000` / `feat/ddda-mali-g720`.
+
+## 1. Evidencia antes de código
+- Antes de editar: leer el log completo más reciente en `logs/device_logs/`, simbolizar crashes de `libnxhost.so` con `llvm-addr2line` / `llvm-objdump` del NDK (binario **sin strip** bajo `android/app/build/intermediates/cxx/.../obj/`), y verificar `si_code`, registros y mapa NSO (`.text` / `.rodata` / `.data` / `.bss`).
+- Prohibido adivinar o aplicar hacks globales (`RWX` ciego, saltar validaciones críticas, romper otros juegos).
+
+## 2. Aislamiento de cambios
+- Preferir perfil / env: `dm/games/010032C00AC58000/`, `env-010032C00AC58000.txt` (fuera de Git en bootstrap).
+- Fixes estructurales solo con evidencia (ej. `text_rx_bytes()` en `loader.c`).
+
+## 3. Base Mali-G720 / Peanuts Native
+- El driver stock Mali (`kbase`) **no** soporta `VK_EXT_map_memory_placed`. No gastar iteraciones forzando `MAP_FIXED` en stock. Usar staging: `DM_VK_MALI_STAGING=1` (más `BC_DECODE=2` / `TEX_OUTPUT=1` del perfil). Handheld / 0.75x si hace falta; LSFG OFF.
+- `SetHeapSize` valida contra `g_heap_cap` (reserva virtual) y el pool (`app_pool` / `svcGetInfo(TotalMemorySize)`). Mantener coherencia: `heap_region = mem_reserve - 0x10000000 - mem_alias - mem_stack` debe cubrir la `req` del log; usar `dm/games/profile_guess.py::heap_signals` como referencia.
+- Tras render 3D: diagnosticar primero knobs existentes (`DM_VK_PUSH_DESC`, `DM_VK_TBUF_COPY`, `DM_CTL` / `DM_KEYS` vía `ctl.txt`) antes de reescribir pipelines Vulkan.
+
+## 4. Guardrail térmico
+- Antes de **cada** run ADB: `adb shell dumpsys battery` → campo `temperature` (décimas °C).
+- Si `>= 415` (41.5 °C): pausar 90 s y re-medir (máx. 2 esperas).
+- Si tras enfriar sigue `>= 420` (42.0 °C): **detener el bucle** y reportarlo.
+- Al finalizar cada prueba: `adb shell am force-stop <package>` y capturar logcat / last-exit.
+
+## 5. Anti-bucles y Git limpio
+- Máximo **5** iteraciones compile/deploy/test por sesión desatendida.
+- Mismo crash exacto (mismo `pc` + misma señal + misma causa) **2 veces seguidas** pese al fix → **DETENER**, revertir cambios especulativos inútiles, documentar en `docs/BLOCKERS.md` / bitácora.
+- Un commit atómico limpio por hito que avance. Nunca dumps, packs, shaders, keys, TTF, ni residuos (`5/`, `avatar/`, `miimodel/`) en Git.
+- Dwell de prueba en teléfono: hasta **35 s** en ciclos autónomos DDDA (screenshots + estabilidad de frames); siempre force-stop al final.
+
+## 6. Bitácora
+- Tras cada iteración actualizar `docs/AUTONOMOUS_LOG.md` (tabla: iteración, commit, hipótesis/cambio, temperatura, hito, ruta log, `screen.png`).
+- Actualizar `docs/PORT_PROGRESS.md` al cerrar la sesión o al alcanzar un hito claro.
