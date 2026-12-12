@@ -146,3 +146,18 @@ It lives under `dm/host/android/` so the Mac and iPhone builds do not include it
 from Recompia revision `75dae2f2ccdada74e6b8ba12ea7de30560a84221`, whose file carries `SPDX-License-Identifier: GPL-3.0-or-later`.
 The Android adaptation keeps the game's original aspect field and corrects its completed projection. The GPL implementation lives under
 `dm/host/android/` so the Mac and iPhone host builds do not include it; the MIT files retain their own license.
+
+---
+
+## MaliPeanutGPT — Additional Third-Party Components & License Clarification
+
+**Root `LICENSE` (MIT) vs. `GPL-3.0-or-later` Android Distribution:**
+The repository's root [`LICENSE`](../LICENSE) is `MIT` (inherited from `nxnative`), and individual MIT-licensed files retain their MIT terms. However, the compiled Android APK (`libnxhost.so`, `libdmsh_xlate.so`, `libunoodle.so`, `vka_memu.c`, and linked GPL components) is a combined work distributed **as a whole under `GPL-3.0-or-later`**, requiring full corresponding source availability for every distributed APK.
+
+- **ZeroFG** (`dm/peanuts/third_party/zerofg/`, integrated via `dm/mali_ext/vka_zerofg.cpp`): Mali Frame Generation engine by [hy300leosquizz-ctrl](https://github.com/hy300leosquizz-ctrl/ZeroFG), dual-licensed `Apache-2.0 OR GPL-2.0-or-later` (see [`LICENSE`](../dm/peanuts/third_party/zerofg/LICENSE) and [`LICENSE-GPL-2.0`](../dm/peanuts/third_party/zerofg/LICENSE-GPL-2.0)); distributed under `GPL-2.0-or-later` / `GPL-3.0-or-later` compatibility in the Android build.
+- **`bc_decoder`** (`dm/peanuts/third_party/bc_decoder/`, integrated via `dm/mali_ext/vka_bc_dec.cpp`): Software BC1–BC7 texture decoder (`SPDX-License-Identifier: MPL-2.0`; `Copyright © 2022 Skyline Team and Contributors`, `Copyright 2019 The SwiftShader Authors`). Compatible with `GPL-3.0-or-later` under MPL-2.0 §3.3.
+- **ASTC Software Decoder** (`dm/peanuts/third_party/astc/video_core/textures/astc.cpp`, `.h`): `SPDX-License-Identifier: GPL-3.0-or-later` (`Copyright 2026 Eden Emulator Project`) and `SPDX-License-Identifier: Apache-2.0` (`Copyright 2016 The University of North Carolina at Chapel Hill`, FasTC).
+- **Single-Header Utilities** (`dm/peanuts/third_party/`):
+  - `ankerl::unordered_dense` v4.8.1 (`MIT`, `Copyright (c) 2022 Martin Leitner-Ankerl`).
+  - `nlohmann/json` v3.12.0 (`MIT`, `Copyright (c) 2013-2025 Niels Lohmann`).
+  - `stb` (`stb_image.h` v2.28, `stb_image_resize.h`, `stb_image_write.h`, public domain / MIT).
