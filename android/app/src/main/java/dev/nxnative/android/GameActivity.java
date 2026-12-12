@@ -770,6 +770,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             // PEANUTS: and a game that starts at its default limit (FrameRateCaps.defaultLimit), which its profile's own limit (none for opt-in present pacing) is not
             if (Prefs.chosenFpsCap(this, id) || FrameRateCaps.ownedBefore(prof)) { int pace = Prefs.paceCap(this, id); env.add("DM_FPS_LIMIT=" + limitRate(pace)); }   // PEANUTS: limitRate, at most the display's highest rate
         } else if (cap >= 0) env.add("DM_FPS_TARGET=" + cap);
+        DddaOptions.fpsTarget(id, env);   // [MALI-EXT] DDDA: a limit above 30 also sets DM_FPS_TARGET (the engine's mMaxFps rows)
         if (prof != null && prof.thermalCap) env.add("DM_THERMAL_CAP=1");   // PEANUTS: thermal_cap: rates above 30 hold 30 while the phone is hot (opt-in; an env.txt DM_THERMAL_CAP=0 comes later and wins)
         if (prof != null && prof.elapsedFrameStep) env.add("DM_FPS_ELAPSED_STEP=1");   // fps_step_elapsed: the host steps the game clock by elapsed time at a cap (loader.c dm_fps_state_apply; an env.txt line comes later and wins)
         if (Prefs.steps(id) && Prefs.hold60(this, id)) env.add("DM_FPS_HOLD60=1");   // Hold 60 fps: one step a frame at the cap of 60 (the in-game panel changes it live)
@@ -786,6 +787,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         String padMap = Prefs.padMap(this, id);   // Button mapping (Game settings, Settings): wins over the label swap's A/B for the buttons it names
         if (!padMap.isEmpty()) env.add("DM_PAD_MAP=" + padMap);
         env.add("DM_MOTION_SENS=" + Prefs.motionFactor(this, id));   // Game settings › Controls › Motion sensitivity (the phone's gyro, 50 % unless the player chose; env.txt lines come later and win)
+        DddaOptions.env(this, id, env);   // [MALI-EXT] DDDA: screen mode, colour grade, texture alpha, experimental switches + boot guard, offline, audio
         if (Prefs.stretch(this, id)) env.add("DM_VK_STRETCH=1");   // Game settings › Display › Stretch to screen (or the in-game panel's Picture rows)
         String aspect = Prefs.aspect(this, id), variant = aspect == null || Profile.of(id) == null ? null : Profile.of(id).aspectVariant(aspect);
         // PEANUTS: aspect_plan rows (aspect_plan.h) are exact-build: pass them, and a shape, only for a main build they name
@@ -1344,12 +1346,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      * this game's host (the next Play of another game would land in it, Native.load) and the save's lock
      */
     private void fail(String why) {
+        DddaOptions.startFailed();   // [MALI-EXT] a failed start is not a player's exit (boot guard)
         if (dev.peanuts.build.ShaderCapture.active(this)) { dev.peanuts.build.ShaderCapture.failure(this, why); end(); return; }   // PEANUTS: Build owns preparation errors
         new dev.peanuts.ui.Sheet(this).setTitle("Cannot start " + getIntent().getStringExtra("name")).setMessage(why)
                 .setPositiveButton("OK", (d, w) -> end()).setCancelable(false).show();
     }
 
     private void end() {
+        DddaOptions.cleanExit(this, titleId());   // [MALI-EXT] the player ended it: the boot guard's count starts again
         ExitWatch.stopped();
         backToFrontend();
         finish();

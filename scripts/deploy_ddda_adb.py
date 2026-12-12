@@ -238,9 +238,10 @@ def push_bootstrap(adb: str, src: Path) -> None:
 
 
 # Ephemeral deploy overrides that must not stick in the on-device env after a test run
-# (launcher Dock/Handheld + Upscaler own DM_OPMODE / SR; DM_KEYS is only for --enter-game).
+# (launcher Dock/Handheld + Upscaler own DM_OPMODE / SGSR; DM_KEYS is only for --enter-game). The 0.2.1 launcher also sends its own FSR / NDSR lines every start,
+# so a deploy override of those is replaced by the launcher at the next start and needs no entry here.
 EPHEMERAL_ENV_KEYS = frozenset({
-    "DM_OPMODE", "DM_VK_PRESENT_SGSR", "DM_VK_FSR", "DM_VK_SR_MODE", "DM_KEYS",
+    "DM_OPMODE", "DM_VK_PRESENT_SGSR", "DM_KEYS",
 })
 
 

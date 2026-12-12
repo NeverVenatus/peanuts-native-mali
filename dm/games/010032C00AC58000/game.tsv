@@ -1,0 +1,72 @@
+# Dragon's Dogma: Dark Arisen (Capcom MT Framework), Switch.
+# Profile created 2026-12-09 from XCI extract (nx_extract --merged).
+# Mali-G720 stock driver: staging + BCn GPU decode + ASTC 4x4 output (see README.md).
+
+# ---- Identity ----
+title_id	010032C00AC58000
+program_id	010032C00AC58000
+
+# ---- App ----
+name	Dragon's Dogma: Dark Arisen
+ipa	DragonsDogmaDarkArisen.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+# Extracted from cartridge dump; display version 1.0.0, Application CNMT version 0.
+build	v0	1.0.0	main=deb6b520bb1e0352eaae90aac407fe08	sdk=e29be8ad6778527aa248310d0c71a8a5	rtld=09aa0f157b8cf44df373510612a0452a	subsdk0=b2bfdeddd143de2d821031fe668d097b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk rtld subsdk0
+# Capcom MT Framework RomFS marker (nativeNXx64 ARC tree); refined after first pack if needed
+romfs_marker	nativeNX/rom/game_main.arc
+zip_store	.arc:.spk:.tex:.mp4:.opus:.adpcm:.metallib
+
+# ---- Memory ----
+# Heap check (20261209-224212): SetHeapSize req 0xc9400000 > cap 0xa0000000.
+# heap_signals: round req to 0xd0000000 beside 1 GiB alias → mem_reserve 0x130000000.
+mem_reserve	0x130000000
+mem_alias	0x40000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# Modules image_bytes ≈ 0x4400000 (log 20261209-225503); default 64 MiB mem_used made the game ask for pool−64MiB while SetHeapSize checks pool−image → LimitReached.
+mem_used	0x4800000
+sys_resource	0x0
+
+# ---- Shader split ----
+# MT Framework ARC v7 + SPK (shader_split.py mtarc_members / mtspk_shaders)
+shader_groups	/=root
+shader_note	Dragon's Dogma: Dark Arisen shaders (MT Framework ARC/SPK; provisional)
+
+# ---- Frame pacing (Mali-G720 thermal) ----
+# Engine is ~30 fps in 3D; chasing DM_FPS_TARGET=60 made ADPF target 16.67 ms and heated to ~42 C.
+# Host cap 30 keeps ADPF at 33.33 ms. Engine 40/60 unlock is documented under docs/ddda_fps_cheats.md (not default).
+fps_limit	30
+fps_limit_max	60
+present_interval	game
+
+# ---- Mali-G720 / stock ARM proprietary (required for this port) ----
+# Launcher Game settings / env-<title>.txt should set these (Prefs: bcnDecoder=2, texOutput=1).
+# Staging also auto-enables on ARM proprietary without map_memory_placed; keep explicit for clarity.
+# Recommended Extra environment (or env-010032C00AC58000.txt in app files):
+#   DM_VK_MALI_STAGING=1
+#   DM_VK_MALI_BC_DECODE=2
+#   DM_VK_MALI_TEX_OUTPUT=1
+#   DM_LANG=es
+#   DM_FPS_TARGET=30
+#   DM_FPS_LIMIT=30
+#   DM_VK_MALI_UPLOAD_OPT=1
+#   DM_VK_MALI_ARCH_OPT=1
+# Do not pin DM_OPMODE / DM_VK_PRESENT_SGSR / DM_VK_FSR / DM_KEYS (launcher owns Dock + Upscaler).
+option	DM_VK_MALI_STAGING	Mali staging buffers	Uses host-visible shadow buffers for guest GPU memory on stock Mali (no placed maps). Required on Mali-G720.	restart
+option	DM_VK_MALI_TEX_OUTPUT	ASTC texture output	Re-encodes decoded BCn textures to ASTC 4x4 when eligible to cut VRAM on Mali. Experimental, restart to apply.	restart
+option	DM_VK_MALI_UPLOAD_OPT	Mali upload opt	Dirty-scan / hold staging uploads to cut write-protection faults on dynamic textures.	restart
+option	DM_VK_MALI_ARCH_OPT	Mali TBDR arch opt	Pass/barrier coalescing aimed at Mali TBDR.	restart
+# DM_VK_MALI_BC_DECODE=2 cannot be an option row (options only pass =1). Ship default via transfer env file / Extra environment.
+# Mali first-run profile (ARM vendorID 0x13b5): measured on Mali-G720 MC7 r49p1 (docs/PORT_PROGRESS.md): staging is required (no VK_EXT_map_memory_placed); 30 fps + SGSR1 keeps ~25 ms GPU and ~33 C; 0.75x internal scale is the handheld baseline (docs/PORT_PROGRESS.md; dm/games/010032C00AC58000/README.md).
+recommend	gpu.vendor=0x13b5	upscaler=sgsr1 fps_cap=30 option.DM_VK_MALI_STAGING=on option.DM_VK_MALI_UPLOAD_OPT=on option.DM_VK_MALI_ARCH_OPT=on
+# fps_lock <main build> <kind> <place> <copies> <scale> <name>: the engine frame limit the host raises to the frame rate cap (hle_fpslock.c; README.md, Frame rate cap).
+# MT Framework mMaxFps: [main+0x24a6840]+0x4c, 30.0f in the game (scale 30: a cap at or below it leaves the field alone). A build known only by its first 16 digits matches by prefix.
+fps_lock	deb6b520bb1e0352eaae90aac407fe08	fps_f32	0x24a6840/0x4c	1	30	MT Framework mMaxFps
+fps_lock	2cdb9b9d70010e88	fps_f32	0x24924d8/0x504c	1	30	MT Framework mMaxFps (1.0.1 community address)

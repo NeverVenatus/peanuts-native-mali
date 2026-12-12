@@ -130,6 +130,10 @@ HOST_BINDING = [
      'checked': 'main e7d2cd194bd65809 (1.03), verified at 30 fps and 60 fps on AYN Odin 2',
      'why': "Visual Concepts engine display object present-interval field set by VCScreen_SetFrameLock",
      'blocked': 'one Visual Concepts title and build on hand'}),
+    ('fps_lock', 'MT Framework mMaxFps', '', {'what': "Capcom MT Framework's time manager maximum frame rate at a fixed global (Dragon's Dogma: Dark Arisen)", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',   # [MALI-EXT]
+     'checked': 'main deb6b520bb1e0352eaae90aac407fe08 (1.0.0): static analysis of the constructor and 127 readers, not yet confirmed on a device (DM_FPS_SCAN logs the field live)',
+     'why': "the game's own time manager object behind a global of main (the constructor stores itself there), at offsets of this build",
+     'blocked': 'one build on hand, and no run has shown the field changing the frame rate yet'}),
     # PEANUTS end
 ]
 # NieR:Automata 1.0.3's frame interval (fps_lock interval rows) and dynamic-resolution floor (drs_floor rows), formerly hle_fpslock.c k_nier_dr: one entry, as before
@@ -282,6 +286,17 @@ OPTION_LEDGER = [   # (title ID, row, entry)
     ('0100CBF022E18000', 'DM_VK_EAGER_TEX', {'class': 'repair', 'what': "a texture pool slot makes and uploads its texture when the slot is written (vka_tex.c write_tex), offered as an option and recommended on every driver",
      'why': "the arena's one-time light-probe bake samples bindless texture pool slots on their first frame; without the uploads they read empty black and the players and crowd stay unlit",
      'retire': "replay: an image made and uploaded for a pool slot before the first draw or dispatch that samples it, for every game, so no profile needs every registered texture made"}),
+]
+OPTION_LEDGER += [   # [MALI-EXT] Dragon's Dogma on the stock Mali driver (dm/games/010032C00AC58000/README.md)
+    ('010032C00AC58000', 'DM_VK_MALI_STAGING', {'class': 'repair', 'what': "guest GPU memory kept in host-visible shadow buffers, because the stock Mali driver (kbase r49p1) has no VK_EXT_map_memory_placed (vka_mem.c)",
+     'why': "the driver cannot map memory at the address the guest uses, so the replay copies between the guest's pages and shadow buffers; also on by default for ARM's proprietary driver without the extension",
+     'retire': "a placed map on Mali (VK_EXT_map_memory_placed in a stock driver), or a replay that reads guest memory through a driver-owned mapping"}),
+    ('010032C00AC58000', 'DM_VK_MALI_TEX_OUTPUT', {'class': 'choice', 'what': "decoded BCn textures re-encoded to ASTC 4x4 when eligible, to cut the textures' memory on Mali (vka_astc_enc)",
+     'why': "a player option for memory: lossy, experimental; the Chimera's alpha planes need DM_VK_MALI_ASTC_ALPHA2P (Settings, Experimental)"}),
+    ('010032C00AC58000', 'DM_VK_MALI_UPLOAD_OPT', {'class': 'choice', 'what': "dirty-scan and hold of staging uploads, to cut the write-protection faults on dynamic textures",
+     'why': "a player option: it trades CPU time of the scan for fewer faults; measured as a gain on Mali-G720 (docs/PORT_PROGRESS.md)"}),
+    ('010032C00AC58000', 'DM_VK_MALI_ARCH_OPT', {'class': 'choice', 'what': "pass and barrier coalescing aimed at Mali's tile-based renderer",
+     'why': "a player option: fewer render passes on a tiler; measured as a gain on Mali-G720 (docs/PORT_PROGRESS.md)"}),
 ]
 _TSB_CHECK = ("a check, not a fix and no repair: the rewriter's Unity 2018 ThreadedStreamBuffer rule makes the load-acquires for every Unity 2018 module (patch_nso.py unity_tsb_sites), "
               "and the profile's `rule unity_tsb <count>` row only makes a rewrite where it changes fewer loads than the cut rows it listed until 2026-12-07 a [RED] line")

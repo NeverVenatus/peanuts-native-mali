@@ -16,3 +16,38 @@ HANDOFF*.md
 ONDEVICE*.md
 STUTTER-TEST*.md
 *.internal.md
+
+# MaliPeanutGPT local builds, artifacts, captures, logs, and private files
+/.mali-dev/
+/build/
+/build_*/
+/out/
+/.gradle-local/
+/.android-local/
+*.apk
+*.aab
+*.apks
+*.nup
+*.nsp
+*.xci
+*.nca
+*.nvncap
+*.keystore
+*.jks
+*.p12
+*.pem
+prod.keys
+title.keys
+env.txt
+env-*.txt
+ctl.txt
+last-exit.txt
+nxnative-logcat*.txt
+
+# DDDA port local device logs / captures (never commit game data)
+/logs/
+!/logs/.gitkeep
+
+# Native device probe binary (rebuild with tools/vk_probe/build.ps1)
+/tools/vk_probe/vk_probe
+/tools/vk_probe/vk_probe.exe

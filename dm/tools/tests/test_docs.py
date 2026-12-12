@@ -242,6 +242,12 @@ BESIDE = {
     'dm/peanuts/import/HOOKS.md': 'notes on the code beside them',
     'dm/peanuts/rt/PORT.md': "the companion runtime port's notes, beside its code",
     'dm/gfx/nvn_metal_mapping.md': "the Metal backend's notes, beside its code",
+    # [MALI-EXT] the Mali fork's own notes (docs/ is the fork's folder; upstream's pages are in peanuts-docs/)
+    '.agents/rules/mali.md': "the Mali port's rules for coding agents, beside .cursor/rules",
+    'docs/PORT_PROGRESS.md': "the Mali port's progress log",
+    'docs/UPSTREAM_AUDIT.md': 'what the fork has against the upstream base, by feature',
+    'docs/ddda_fps_cheats.md': "Dragon's Dogma frame-rate addresses and how they were found",
+    'docs/THIN_FORK_GUIDE.md': 'how the fork is laid out over upstream, and how a new upstream release is brought in',
 }
 # The old paths installed apps open (peanuts-docs/STYLE.md, "Paths installed apps open"): each stays as one line linking the moved page
 STUBS = {'peanuts/docs/FAQ.md': 'peanuts-docs/players/faq/README.md'}

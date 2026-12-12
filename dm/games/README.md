@@ -132,6 +132,7 @@ One row per profile; the notes are each profile's `README.md`.
 | [DRAGON QUEST III HD-2D Remake](01003E601E324000/README.md) | `01003E601E324000` | 1.1.2 | 16.2.6 | Unreal Engine 4.27 | NVN |
 | [DRAGON QUEST VII Reimagined](0100A9D01C446000/README.md) | `0100A9D01C446000` | 1.2.0 | 19.3.1 | Unreal Engine 4.27 | NVN |
 | [DRAGON QUEST XI S: Echoes of an Elusive Age – Definitive Edition](01006C300E9F0000/README.md) | `01006C300E9F0000` | 1.0.4 | 7.3.2 | Unreal Engine 4.18 | NVN |
+| [Dragon's Dogma: Dark Arisen](010032C00AC58000/README.md) | `010032C00AC58000` | 1.0.0 (base) | not read | Capcom MT Framework | NVN <!-- MALI-EXT: Mali-G720 stock-driver port --> |
 | [Dying Light Platinum Edition](01008C8012920000/README.md) | `01008C8012920000` | 1.0.5 | 12.3 | Chrome Engine 6 (Techland) | NVN |
 | [EA SPORTS FC 27](0100C49025D3E000/README.md) | `0100C49025D3E000` | 1.8d.6523 | 22.2.0 | Frostbite 2025.1.2 (its NVN renderer in an NRO) | NVN |
 | [Europa](0100C8E01DD16000/README.md) | `0100C8E01DD16000` | 1.4.0 | 17.5.3 | Unreal Engine 4.26 / 4.27 | NVN <!-- PEANUTS: Peanuts-only profile --> |
@@ -473,6 +474,7 @@ One row per profile; the notes are each profile's `README.md`.
   | `vegetation` | `on`, `off` (a game with `mesh_vegetation_cut`) | Full vegetation |
   | `skip_layers` | `on`, `off` (a game with `skip_layers`) | Speedhack |
   | `pso_async` | `on`, `off` | Background pipelines <!-- PEANUTS(upstream-candidate) --> |
+  | `res_scale` | `0.5`, `0.65`, `0.75`, `0.85`, `1` (a game without a `render_cfg` row) | Super Resolution (Internal Resolution Scale) |
   | `option.<ENV>` | `on`, `off` (a profile `option` row) | the option's row |
 
 ### Readiness rows
