@@ -1,0 +1,42 @@
+name: ci-build
+
+# Thin fork CI: the Python suites + the forbidden-files guard, then the light ARM64 APK as an artifact.
+
+on:
+  push:
+    branches: [main, feat/base-0.2.1-mali]
+  pull_request:
+    branches: [main, feat/base-0.2.1-mali]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      # forbidden files, recommend rows, test_docs, test_env_switches, test_advanced_settings, test_android_recommend, test_mali_update
+      - name: Checks
+        run: python scripts/ci_python_tests.py
+
+  apk:
+    needs: tests
+    uses: ./.github/workflows/mali-build-apk.yml
+    with:
+      signed: false

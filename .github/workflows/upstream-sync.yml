@@ -1,0 +1,346 @@
+name: upstream-sync
+
+# Thin fork: follows igawa6/peanuts-native. Daily (and on demand) it compares the newest upstream release tag with UPSTREAM_VERSION.
+#   same tag            -> green in seconds, nothing else runs
+#   new tag, clean merge -> branch sync/upstream-<tag>, tests, signed light APK + SHA256SUMS.txt, pull request, GitHub PRE-release
+#   new tag, conflict    -> nothing is pushed; an Issue labeled "upstream-sync" lists the files and the exact commands to resolve it locally
+# The pre-release is not offered by the in-app updater (it reads /releases/latest). After you test the APK, publish it:  gh release edit <tag> --prerelease=false
+# One-time repository settings (docs/THIN_FORK_GUIDE.md): Settings > Actions > General > Workflow permissions: "Read and write" + "Allow GitHub Actions to create and approve pull requests".
+# No secrets are written in this file; SIGNING_KEYSTORE_BASE64, SIGNING_STORE_PASS, SIGNING_KEY_ALIAS and SIGNING_KEY_PASS are optional (debug key otherwise).
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'Fork branch to bring up to date (empty: the repository default branch)'
+        required: false
+        default: ''
+      tag:
+        description: 'Upstream tag to sync (empty: the newest upstream release). Use it to retry a tag or to take a specific one.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: igawa6/peanuts-native
+  UPSTREAM_URL: https://github.com/igawa6/peanuts-native.git
+
+jobs:
+  sync:
+    # never on the upstream repository itself
+    if: github.repository != 'igawa6/peanuts-native'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      status: ${{ steps.final.outputs.status }}   # uptodate | conflict | failed (checks) | merged (builds next)
+      tag: ${{ steps.detect.outputs.tag }}
+      branch: ${{ steps.detect.outputs.branch }}
+      base: ${{ steps.detect.outputs.base }}
+      version: ${{ steps.merge.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base || github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Look for a new upstream release
+        id: detect
+        env:
+          BASE_IN: ${{ inputs.base || github.event.repository.default_branch }}
+          TAG_IN: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          current="$(tr -d ' \r\n' < UPSTREAM_VERSION)"
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$'
+          new="$TAG_IN"
+          if [ -z "$new" ]; then
+            new="$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if ! [[ "$new" =~ $tag_re ]]; then
+              new="$(gh api --paginate "repos/$UPSTREAM_REPO/tags" --jq '.[].name' | grep -E "$tag_re" | sort -V | tail -n1 || true)"
+            fi
+          fi
+          if ! [[ "$new" =~ $tag_re ]]; then
+            echo "::error::could not read a release tag (v<X>.<Y>.<Z>-<n>) from $UPSTREAM_REPO (got '$new')"
+            exit 1
+          fi
+          {
+            echo "tag=$new"
+            echo "base=$BASE_IN"
+            echo "branch=sync/upstream-$new"
+          } >> "$GITHUB_OUTPUT"
+          newest="$(printf '%s\n%s\n' "$current" "$new" | sort -V | tail -n1)"
+          status=new
+          if [ -z "$TAG_IN" ] && { [ "$new" = "$current" ] || [ "$newest" = "$current" ]; }; then
+            status=uptodate
+            echo "### Upstream sync" >> "$GITHUB_STEP_SUMMARY"
+            echo "UPSTREAM_VERSION is \`$current\`; the newest upstream release is \`$new\`. Nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -z "$TAG_IN" ] && [ -n "$(gh pr list --repo "$REPO" --head "sync/upstream-$new" --state open --json number --jq '.[].number')" ]; then
+            # a pull request for this tag already waits: leave it alone
+            status=uptodate
+            echo "A pull request for sync/upstream-$new is already open." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "A new upstream release: $current -> $new"
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Merge the upstream tag
+        id: merge
+        if: steps.detect.outputs.status == 'new'
+        env:
+          TAG: ${{ steps.detect.outputs.tag }}
+          BRANCH: ${{ steps.detect.outputs.branch }}
+          BASE: ${{ steps.detect.outputs.base }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout -B "$BRANCH" "origin/$BASE"
+
+          if git merge --no-ff --no-commit "$TAG" > merge.log 2>&1; then
+            conflicts=""
+          else
+            conflicts="$(git diff --name-only --diff-filter=U | grep -v '^\.github/workflows/' || true)"
+            if [ -z "$conflicts" ] && [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+              # the merge failed without a conflict (unrelated histories, local changes...): treat it as a conflict report
+              conflicts="(no conflicting file: $(tail -n1 merge.log))"
+            fi
+          fi
+
+          if [ -n "$conflicts" ]; then
+            git merge --abort 2>/dev/null || git reset --hard "origin/$BASE"
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "$conflicts" > conflicts.txt
+            exit 0
+          fi
+
+          # GITHUB_TOKEN cannot push changes under .github/workflows: keep this fork's workflows as they are on the base branch
+          git rm -rqf --ignore-unmatch .github/workflows
+          git checkout "origin/$BASE" -- .github/workflows
+
+          printf '%s\n' "$TAG" > UPSTREAM_VERSION
+          printf '1' > MALI_REVISION
+          git add UPSTREAM_VERSION MALI_REVISION
+          if [ ! -f .git/MERGE_HEAD ] && git diff --cached --quiet; then
+            echo "status=nochange" >> "$GITHUB_OUTPUT"   # the tag is already in the base branch
+            exit 0
+          fi
+          git commit -q -m "chore: sync upstream $TAG" -m "Merge of $UPSTREAM_REPO $TAG into $BASE. UPSTREAM_VERSION=$TAG, MALI_REVISION=1."
+          echo "version=$(python scripts/ci_package_release.py --version)" >> "$GITHUB_OUTPUT"
+          echo "status=merged" >> "$GITHUB_OUTPUT"
+
+      - name: Checks after the merge
+        id: checks
+        if: steps.merge.outputs.status == 'merged'
+        run: |
+          set +e
+          python scripts/ci_python_tests.py 2>&1 | tee checks.log
+          if [ "${PIPESTATUS[0]}" -eq 0 ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT"; fi
+          exit 0
+
+      - name: Push the sync branch
+        if: steps.merge.outputs.status == 'merged'
+        env:
+          BRANCH: ${{ steps.detect.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git push --force -u origin "$BRANCH"   # our own sync branch: a retry replaces the earlier attempt
+
+      - name: Tests failed after a clean merge
+        id: failed
+        if: steps.merge.outputs.status == 'merged' && steps.checks.outputs.ok == 'false'
+        env:
+          TAG: ${{ steps.detect.outputs.tag }}
+          BRANCH: ${{ steps.detect.outputs.branch }}
+          BASE: ${{ steps.detect.outputs.base }}
+        run: |
+          set -euo pipefail
+          gh label create upstream-sync --color 5319e7 --description "Upstream sync needs a person" --repo "$REPO" 2>/dev/null || true
+          {
+            echo "The merge of upstream \`$TAG\` into \`$BASE\` had no conflict, but the checks failed. The branch \`$BRANCH\` is pushed so you can fix it; no APK or release was made."
+            echo
+            echo "Last lines of the checks (full log: the run $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID):"
+            echo '```'; grep -E '^(FAIL|ERROR|\[RED\]|failed)' checks.log | tail -n 40 || true; echo '```'
+            echo
+            echo "To fix it in Cursor:"
+            echo '```'
+            echo "git fetch origin $BRANCH"
+            echo "git checkout $BRANCH"
+            echo "python scripts/ci_python_tests.py"
+            echo "# fix, commit, push; then open the pull request or run this workflow again"
+            echo '```'
+          } > issue.md
+          existing="$(gh issue list --repo "$REPO" --label upstream-sync --state open --search "in:title $TAG" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then gh issue comment "$existing" --repo "$REPO" --body-file issue.md
+          else gh issue create --repo "$REPO" --label upstream-sync --title "Upstream $TAG: checks fail after the merge" --body-file issue.md; fi
+          echo "status=failed" >> "$GITHUB_OUTPUT"
+
+      - name: Conflict report
+        if: steps.merge.outputs.status == 'conflict'
+        env:
+          TAG: ${{ steps.detect.outputs.tag }}
+          BRANCH: ${{ steps.detect.outputs.branch }}
+          BASE: ${{ steps.detect.outputs.base }}
+        run: |
+          set -euo pipefail
+          gh label create upstream-sync --color 5319e7 --description "Upstream sync needs a person" --repo "$REPO" 2>/dev/null || true
+          current="$(tr -d ' \r\n' < UPSTREAM_VERSION)"
+          {
+            echo "A new upstream release **\`$TAG\`** is out (this fork is on \`$current\`), and merging it into \`$BASE\` conflicts. Nothing was pushed."
+            echo
+            echo "Conflicting files:"
+            echo '```'; cat conflicts.txt; echo '```'
+            echo
+            echo "Resolve it in Cursor, keeping \`dm/mali_ext/\`, \`android/app/src/mali_ext/\`, \`android/host/mali_ext.cmake\`, \`android/app/mali_ext.gradle\` and every \`// [MALI-EXT]\` hook (docs/THIN_FORK_GUIDE.md lists them):"
+            echo '```'
+            echo "git fetch origin"
+            echo "git remote add upstream $UPSTREAM_URL   # once"
+            echo "git fetch upstream --tags"
+            echo "git checkout -B $BRANCH origin/$BASE"
+            echo "git merge $TAG"
+            echo "# for each conflicting file: keep upstream's version and re-add the one-line [MALI-EXT] hook"
+            echo "# (files under dm/mali_ext/ and */mali_ext* are ours: git checkout --ours -- <path>)"
+            echo "git add -A"
+            echo "echo $TAG > UPSTREAM_VERSION && echo 1 > MALI_REVISION"
+            echo "python scripts/ci_python_tests.py"
+            echo "git commit -m \"chore: sync upstream $TAG\""
+            echo "git push -u origin $BRANCH"
+            echo '```'
+            echo "Then run the **upstream-sync** workflow with tag \`$TAG\` (or open the pull request by hand)."
+          } > issue.md
+          existing="$(gh issue list --repo "$REPO" --label upstream-sync --state open --search "in:title $TAG" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then gh issue comment "$existing" --repo "$REPO" --body-file issue.md
+          else gh issue create --repo "$REPO" --label upstream-sync --title "Upstream $TAG: merge conflicts" --body-file issue.md; fi
+          echo "### Upstream sync: conflicts with \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          cat conflicts.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Result
+        id: final
+        if: success()
+        env:
+          DETECT: ${{ steps.detect.outputs.status }}
+          MERGE: ${{ steps.merge.outputs.status }}
+          CHECKS: ${{ steps.checks.outputs.ok }}
+        run: |
+          if   [ "$DETECT" != "new" ];                       then s=uptodate
+          elif [ "$MERGE" = "conflict" ];                    then s=conflict
+          elif [ "$MERGE" = "nochange" ];                    then s=uptodate
+          elif [ "$MERGE" = "merged" ] && [ "$CHECKS" = "true" ]; then s=merged
+          else s=failed
+          fi
+          echo "status=$s" >> "$GITHUB_OUTPUT"
+          echo "Upstream sync result: $s"
+
+  apk:
+    needs: sync
+    if: needs.sync.outputs.status == 'merged'
+    uses: ./.github/workflows/mali-build-apk.yml
+    with:
+      ref: ${{ needs.sync.outputs.branch }}
+      signed: true
+    secrets:
+      SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+      SIGNING_STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+      SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+      SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+
+  publish:
+    needs: [sync, apk]
+    if: needs.sync.outputs.status == 'merged' && needs.apk.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      BRANCH: ${{ needs.sync.outputs.branch }}
+      BASE: ${{ needs.sync.outputs.base }}
+      VERSION: ${{ needs.sync.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mali-apk
+          path: out
+
+      - name: Pull request and pre-release
+        run: |
+          set -euo pipefail
+          gh label create upstream-sync --color 5319e7 --description "Upstream sync needs a person" --repo "$REPO" 2>/dev/null || true
+          release_tag="v$VERSION"
+          {
+            echo "Sync with upstream \`$TAG\` (clean merge of \`$UPSTREAM_REPO\` into \`$BASE\`)."
+            echo
+            echo "- UPSTREAM_VERSION = \`$TAG\`, MALI_REVISION = 1, app version **$VERSION**"
+            echo "- checks (forbidden files, recommend rows, test_docs, test_env_switches, test_advanced_settings, test_android_recommend, test_mali_update): passed"
+            echo "- APK + SHA256SUMS.txt: pre-release \`$release_tag\` (the in-app updater ignores pre-releases)"
+            echo
+            echo "Before merging: install the pre-release APK over the current app, play a short DDDA session, then publish it with \`gh release edit $release_tag --prerelease=false\` and merge this PR **without squashing** (the release tag points at this branch's head)."
+            echo
+            echo "Upstream changes: https://github.com/$UPSTREAM_REPO/releases/tag/$TAG"
+          } > pr.md
+          if [ -z "$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --repo "$REPO" --base "$BASE" --head "$BRANCH" --title "chore: sync upstream $TAG" --body-file pr.md --label upstream-sync
+          fi
+          {
+            echo "Mali thin fork build on upstream \`$TAG\`. Pre-release: test it, then publish."
+            echo
+            echo "Verify the download against \`SHA256SUMS.txt\` before installing."
+          } > notes.md
+          if gh release view "$release_tag" --repo "$REPO" > /dev/null 2>&1; then
+            gh release upload "$release_tag" out/* --repo "$REPO" --clobber
+          else
+            gh release create "$release_tag" out/* --repo "$REPO" --target "$BRANCH" --prerelease --title "$release_tag" --notes-file notes.md
+          fi
+          echo "### Upstream sync: \`$TAG\` merged into \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Pre-release \`$release_tag\` and a pull request were created." >> "$GITHUB_STEP_SUMMARY"
+
+  build-failed:
+    needs: [sync, apk]
+    if: needs.sync.outputs.status == 'merged' && needs.apk.result == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      BRANCH: ${{ needs.sync.outputs.branch }}
+    steps:
+      - name: Issue
+        run: |
+          set -euo pipefail
+          gh label create upstream-sync --color 5319e7 --description "Upstream sync needs a person" --repo "$REPO" 2>/dev/null || true
+          body="The merge of upstream \`$TAG\` is clean and the checks pass, but the APK build failed. Branch \`$BRANCH\` is pushed. Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID. Reproduce locally with the Gradle command in .github/workflows/mali-build-apk.yml."
+          existing="$(gh issue list --repo "$REPO" --label upstream-sync --state open --search "in:title $TAG" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then gh issue comment "$existing" --repo "$REPO" --body "$body"
+          else gh issue create --repo "$REPO" --label upstream-sync --title "Upstream $TAG: APK build fails" --body "$body"; fi

@@ -1,0 +1,123 @@
+name: mali-build-apk
+
+# Reusable job of the Mali thin fork: builds the light (single-game, no packs) ARM64 APK and uploads it with SHA256SUMS.txt as the artifact "mali-apk".
+# Called by ci-build.yml (unsigned: a debug key made on the runner) and by upstream-sync.yml (signed when the secrets exist).
+# Signing secrets (all optional): SIGNING_KEYSTORE_BASE64, SIGNING_STORE_PASS, SIGNING_KEY_ALIAS, SIGNING_KEY_PASS. Nothing here prints them.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Branch, tag or SHA to build (empty: the ref of the calling workflow)'
+        type: string
+        default: ''
+      signed:
+        description: 'Sign with the SIGNING_* secrets when they exist'
+        type: boolean
+        default: false
+    secrets:
+      SIGNING_KEYSTORE_BASE64:
+        required: false
+      SIGNING_STORE_PASS:
+        required: false
+      SIGNING_KEY_ALIAS:
+        required: false
+      SIGNING_KEY_PASS:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GAME_ID: '010032C00AC58000'
+      KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+      STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+      KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+      KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Android SDK pieces (NDK, CMake, platform)
+        run: |
+          set -euo pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" > /dev/null
+
+      - name: Choose the signing key
+        id: key
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.signed }}" = "true" ] && [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "::add-mask::$KEY_ALIAS"
+            {
+              echo "NX_SIGN_STORE=$RUNNER_TEMP/release.jks"
+              echo "NX_SIGN_ALIAS=$KEY_ALIAS"
+              echo "NX_SIGN_PASS=$STORE_PASS"
+            } >> "$GITHUB_ENV"
+            # The launcher's own signing config uses one password for the store and the key.
+            if [ -n "$KEY_PASS" ] && [ "$KEY_PASS" != "$STORE_PASS" ]; then
+              echo "::error::SIGNING_KEY_PASS differs from SIGNING_STORE_PASS: the build signs with one password for both; re-export the key with equal passwords"
+              exit 1
+            fi
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the APK (ARM64 native + launcher)
+        working-directory: android/app
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          COMMON=(-PnxApp=peanuts -PnxAppId=ddda -PnxGenericHost=false -PnxDevSingleGame=true "-PnxGames=$GAME_ID" -PnxPackEngine=fake "-PnxMaliUpdateRepo=${{ github.repository }}" --console=plain --no-daemon)
+          if [ "${{ steps.key.outputs.mode }}" = "release" ]; then
+            ./gradlew -PnxRelease=true "${COMMON[@]}" assembleRelease
+            echo "APK_PATH=android/app/build/outputs/apk/release/nxnative-release.apk" >> "$GITHUB_ENV"
+          else
+            ./gradlew "${COMMON[@]}" assembleDebug
+            echo "APK_PATH=android/app/build/outputs/apk/debug/nxnative-debug.apk" >> "$GITHUB_ENV"
+          fi
+
+      - name: Name the APK and write SHA256SUMS.txt
+        run: python scripts/ci_package_release.py "$APK_PATH" out
+
+      - name: Remove the keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Mali APK"
+            echo "- version: \`$(python scripts/ci_package_release.py --version)\`"
+            echo "- signed with: **${{ steps.key.outputs.mode }}** key"
+            if [ "${{ steps.key.outputs.mode }}" = "debug" ]; then
+              echo "- A debug key made on this runner is new every run: this APK cannot be installed over another build. Set the SIGNING_* secrets (docs/THIN_FORK_GUIDE.md) for installable releases."
+            fi
+            echo '```'; cat out/SHA256SUMS.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mali-apk
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
