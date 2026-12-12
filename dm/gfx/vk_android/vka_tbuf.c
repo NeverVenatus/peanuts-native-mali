@@ -40,7 +40,7 @@ static int not_placed(const tb_t *t, const char *as) {
 typedef struct { VkBuffer buf; VkDeviceSize off, range; VkFormat fmt; VkBufferView v; uint64_t last; } tview;
 static tview g_v[NVIEW]; static int g_nv; static uint32_t g_vgen;
 static void destroy_view(void *a) { vk.vkDestroyBufferView(V.dev, (VkBufferView)a, NULL); }
-static void retire_view(VkBufferView v) { if (v) vka_after(vka_fence_last(), destroy_view, (void *)v); }
+static void retire_view(VkBufferView v) { if (v) vka_after(vka_fence_last() + 1, destroy_view, (void *)v); }
 // DM_VK_TBUF (live; A/B): 1 (default) binds buffer textures as above, 2 leaves the storage texel buffers unbound (shaders read buffer textures but write none), 0 binds none (as before)
 static int tbuf_mode(void) { return VKA_ENV("DM_VK_TBUF", 1); }
 VkBufferView vka_tbuf_view(int id, int writes) {
@@ -50,6 +50,8 @@ VkBufferView vka_tbuf_view(int id, int writes) {
     if (n < t.elems) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("buffer texture ID %d: %u elements, the device's texel buffers hold %llu: the rest reads as zero", id, t.elems, (unsigned long long)max); }
     VkDeviceSize range = (VkDeviceSize)n * t.f.bpb, off = 0; VkBuffer buf = VK_NULL_HANDLE;
     if (vka_gpu_addr_run(t.addr, range, &buf, &off) < range) { not_placed(&t, "texel buffer"); return VK_NULL_HANDLE; }   // PEANUTS: resolve virtual pool texel buffers
+    if (!writes)
+        vka_tex_gw_sync_cpu_to_gpu_src(t.addr, range, 1, M6E_SRC_TBUF);
     VkDeviceSize al = V.props.limits.minTexelBufferOffsetAlignment;
     if (al > 1 && off % al) {
         static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
@@ -97,7 +99,7 @@ static void destroy_img(void *a) {
     if (x->mem) vk.vkFreeMemory(V.dev, x->mem, NULL);
     free(x);
 }
-static void retire_img(const timg *x) { timg *c = malloc(sizeof *c); if (!c) return; *c = *x; vka_after(vka_fence_last(), destroy_img, c); }
+static void retire_img(const timg *x) { timg *c = malloc(sizeof *c); if (!c) return; *c = *x; vka_after(vka_fence_last() + 1, destroy_img, c); }
 // The image shapes a buffer texture can be read as: 2D (rows of ROW texels) or 1D, no array, multisample or depth compare
 static int shape(uint8_t dim, int *is2d) {
     if (dim & (DMSH_VK_DIM_ARRAY | DMSH_VK_DIM_MS | DMSH_VK_DIM_DEPTH)) return 0;
@@ -174,6 +176,7 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
             VRED("buffer texture ID %d at %#llx: offset %#llx in its segment is not a multiple of its texel size (%u): not copied into its image", id, (unsigned long long)t.addr, (unsigned long long)off, t.f.bpb);
         return;
     }
+    vka_tex_gw_sync_cpu_to_gpu_src(t.addr, bytes, vka_mali_upload_opt_on() ? 1 : 0, M6E_SRC_TBUF);
     vka_barrier(cb);   // the work recorded before (stores into the memory) before the copy reads it
     if (!x->laid) {
         VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,

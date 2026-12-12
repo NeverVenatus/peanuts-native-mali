@@ -445,7 +445,7 @@ static inline int fpl_parse(const char *spec, const char *build, struct fpl_rows
         return -1;
     }
     size_t n = strlen(f[0]);
-    if (n < 28 || n > 64 || f[0][strspn(f[0], "0123456789abcdef")])
+    if (n < 16 || n > 64 || f[0][strspn(f[0], "0123456789abcdef")])   // [MALI-EXT] 16 digits: a build known only by its first 16 (DDDA 1.0.1), matched as a prefix below
       return -1;
     struct fpl_row r = {0};
     unsigned kind = FPL_NKINDS;
@@ -494,7 +494,7 @@ static inline int fpl_parse(const char *spec, const char *build, struct fpl_rows
     if (!*f[4] || f[4][strspn(f[4], "0123456789")] || strlen(f[4]) > 10)
       return -1;
     unsigned long long scale = strtoull(f[4], NULL, 10);
-    if (kind == FPL_TICKS_U32 ? scale < 120 || scale > UINT32_MAX : scale != 0)
+    if (kind == FPL_TICKS_U32 ? scale < 120 || scale > UINT32_MAX : kind == FPL_FPS_F32 ? scale > 240 : scale != 0)   // [MALI-EXT] fps_f32 scale: the game's own cap, never lowered
       return -1;
     r.scale = (uint32_t)scale;
     size_t wn = strlen(f[5]);
@@ -502,7 +502,7 @@ static inline int fpl_parse(const char *spec, const char *build, struct fpl_rows
         f[5][strspn(f[5], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._/()'+:-")])
       return -1;
     memcpy(r.what, f[5], wn + 1);
-    if (strcmp(f[0], build))
+    if (n < 32 ? strncmp(f[0], build, n) : strcmp(f[0], build))   // [MALI-EXT] a build id shorter than 32 digits is a prefix
       continue;
     if (result.n == FPL_MAX_ROWS)
       return -1;

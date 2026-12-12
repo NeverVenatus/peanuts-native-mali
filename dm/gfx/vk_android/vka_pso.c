@@ -6,6 +6,8 @@
 // so the next start builds from it. Layouts follow dmsh_abi_vk.h: set 0 the per-draw records of every stage (push descriptors when they fit), set 1 the pools (vka_tex.c)
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_crumb.h"
+#include "vka_spvpatch.h"
 #include "vk_android.h"   // PEANUTS: startup pipeline prewarm
 #include "../../peanuts/peanuts_swhot.h"   // PEANUTS: Smoother next start (learning on): the pipelines a game's runs used (sw_*)
 #include "../../peanuts/peanuts_swtf.h"   // PEANUTS: and the transform feedback capture pipelines they made (sw_tf_*)
@@ -440,6 +442,7 @@ typedef struct {
     VkFormat cf[8]; VkPipelineRenderingCreateInfo ri; VkGraphicsPipelineCreateInfo ci; int tess, mesh;   // mesh: a task / mesh pipeline (pstate_fill)
     VkDescriptorSetLayout set0;   // the layout's set 0 (the library probe's independent-sets layout)
     vka_shader *sh[VKA_NSTAGE];
+    uint8_t clip_emu_active;      // PEANUTS(mali-port IC-G19): pipeline uses lowered ClipDistance VS + synth/prologue FS
 } pstate;
 
 // A VkFormat's class for colour outputs: 1 UINT, 2 SINT, 0 the rest (float, normalized, scaled)
@@ -469,16 +472,24 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
     P->gl_true = VK_TRUE; P->me = (VkSpecializationMapEntry){DMSH_VK_SPEC_GL_DEPTH, 0, sizeof(VkBool32)}; P->spec = (VkSpecializationInfo){1, &P->me, sizeof P->gl_true, &P->gl_true};
     P->afunc = k->alpha_func; P->ae = (VkSpecializationMapEntry){DMSH_VK_SPEC_ALPHA_FUNC, 0, sizeof(uint32_t)};   // the alpha test's function on an F_ALPHA_TEST pixel shader
     P->aspec = (VkSpecializationInfo){1, &P->ae, sizeof P->afunc, &P->afunc};
+    int vs_ss = -1, fs_ss = -1;
+    int fs_var_eff = DMSH_VK_MOD_BASE;
+    uint32_t fs_fu_eff = 0, fs_fsm_eff = 0, fs_narrow_eff = 0;
+    uint64_t vs_tex_u = 0, vs_tex_s = 0, fs_tex_u = 0, fs_tex_s = 0;
     for (int i = 0; i < nord; i++) {
         vka_shader *s = sh[order[i]]; if (!s) continue;
         int fs = order[i] == 1, gl = k->gl_depth && order[i] == last_pre && (s->e->flags & DMSH_VK_F_GL_DEPTH);
         uint32_t fu = 0, fsm = 0; if (fs && k->fs_variant == VKA_FS_RETYPE) fout_masks(s, k, &fu, &fsm);
+        uint32_t narrow = (fs && vka_rt_narrow_on()) ? vka_rt_narrow_mask(k->cfmt, k->ncolor) : 0;
         int variant = fs ? k->fs_variant : DMSH_VK_MOD_BASE; // PEANUTS (PR #164)
         if (fs && variant == DMSH_VK_MOD_UINT_MIXED && k->samples <= 1 && s->key == UINT64_C(0x8094803e3085cb63) &&
             V.driver_id == VK_DRIVER_ID_MESA_TURNIP && strstr(V.props.deviceName, "Adreno (TM) 740"))
             variant = VKA_MOD_TERRAIN_NORMAL;
-        VkShaderModule mod = order[i] == 0 && (k->vin_u | k->vin_s) ? vka_shader_vin_module(s, k->vin_u, k->vin_s) : order[i] == 2 && k->gs_fx ? vka_shader_gs_module(s)
-                           : fs && k->fs_variant == VKA_FS_RETYPE ? (fu | fsm ? vka_shader_fout_module(s, fu, fsm) : vka_shader_module(s, DMSH_VK_MOD_BASE))
+        VkShaderModule mod = (V.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY && !mesh && order[i] == 0 && !(k->vin_u | k->vin_s) && VKA_ENV("DM_VK_VS_NOCLIP", 0)) ? vka_shader_noclip_module(s)
+                           : (V.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY && !sh[1] && !mesh && order[i] == 0 && s->key == UINT64_C(0x206f0c6f284f21e1) && VKA_ENV("DM_VK_VS_NOPAD", 0)) ? vka_shader_nopad_module(s)
+                           : order[i] == 0 && (k->vin_u | k->vin_s) ? vka_shader_vin_module(s, k->vin_u, k->vin_s) : order[i] == 2 && k->gs_fx ? vka_shader_gs_module(s)
+                           : fs && k->fs_variant == VKA_FS_RETYPE ? (fu | fsm ? vka_shader_fout_module(s, fu, fsm, narrow) : vka_shader_module(s, DMSH_VK_MOD_BASE))
+                           : fs && narrow ? vka_shader_narrow_module(s, variant, narrow)
                            : vka_shader_module(s, variant); // PEANUTS (PR #164)
         if (!mod && order[i] == 2 && k->gs_fx) mod = vka_shader_module(s, DMSH_VK_MOD_BASE);   // no module with the claim (logged): the shader as it is
         if (mod && order[i] == 2 && sh[1]) {   // the pixel shader's inputs the geometry shader does not write, added (vka_shader_gs_link_module); none: the module above
@@ -493,20 +504,101 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
         int rg = vka_shader_tex_range(s);
         if (rg >= 0 && rg < 5 && (k->tex_u[rg] | k->tex_s[rg])) {
             vka_texmod_key tk = {fs ? (k->fs_variant == VKA_FS_RETYPE ? DMSH_VK_MOD_BASE : k->fs_variant) : DMSH_VK_MOD_BASE, order[i] == 0 ? k->vin_u : 0, order[i] == 0 ? k->vin_s : 0,
-                                 fu, fsm, frz ? gl : -1, k->tex_u[rg], k->tex_s[rg]};
+                                 fu, fsm, frz ? gl : -1, k->tex_u[rg], k->tex_s[rg], narrow};
             VkShaderModule t = order[i] == 2 && k->gs_fx ? VK_NULL_HANDLE : vka_shader_tex_module(s, &tk);
-            if (t) mod = t;
+            if (t) {
+                mod = t;
+                if (order[i] == 0) { vs_tex_u = k->tex_u[rg]; vs_tex_s = k->tex_s[rg]; }
+                else if (fs) { fs_tex_u = k->tex_u[rg]; fs_tex_s = k->tex_s[rg]; }
+            }
             else VRED_ONCE("%016llx: a stage module with its textures retyped was not made: its integer texture views are read as floats", (unsigned long long)s->key);
         }
         // A pixel module that reports its pool reads was given early depth tests where they give the late ones' result; alpha to coverage, or its alpha test on, takes the
         // twin without them (vka_shader.c "Texture pool reads")
-        if (fs) mod = vka_shader_pfb_pick(mod, k->a2c, k->alpha_func);
+        if (fs) {
+            mod = vka_shader_pfb_pick(mod, k->a2c, k->alpha_func);
+            fs_var_eff = (k->fs_variant == VKA_FS_RETYPE) ? DMSH_VK_MOD_BASE : variant;
+            fs_fu_eff = fu; fs_fsm_eff = fsm; fs_narrow_eff = narrow;
+        }
         uint32_t n = P->ns++;
+        if (order[i] == 0) vs_ss = (int)n;
+        else if (fs) fs_ss = (int)n;
         P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = (VkShaderStageFlagBits)stage_bit(s->e->stage), .module = mod, .pName = "main",
                                                     .pSpecializationInfo = frz ? NULL : gl ? &P->spec : fs && P->afunc && (s->e->flags & DMSH_VK_F_ALPHA_TEST) ? &P->aspec : NULL};
         uint32_t pin = (s->e->flags & DMSH_VK_F_SUBGROUP) ? vka_shader_sg_pin(s->e->stage) : 0;   // subgroup shaders of a stage whose size the device varies: pinned to the library's (vka_shader_sg_pin)
         if (pin) { P->rsg[n] = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = pin};
                    P->ss[n].pNext = &P->rsg[n]; }
+    }
+    // PEANUTS(mali-port IC-G19): capability-gated BuiltIn ClipDistance lowering (!V.clip_dist && DM_VK_MALI_CLIP_EMU=1)
+    if (V.clip_emu) {
+        if (mesh && sh[7]) {
+            vka_spv_clip_info mi;
+            int mst = vka_shader_clip_inspect(sh[7], &mi);
+            if (mst != VKA_SPV_CLIP_NONE) {
+                vka_shader_clip_refusal(sh[7]->key, sh[1] ? sh[1]->key : 0, mst == VKA_SPV_CLIP_ERROR ? "mesh_inspect_error" : "mesh_stage_clip");
+                return 0;
+            }
+        } else if (!mesh && sh[0] && vs_ss >= 0) {
+            vka_spv_clip_info vsi;
+            int vst = vka_shader_clip_inspect(sh[0], &vsi);
+            if (vst == VKA_SPV_CLIP_ERROR || vst == VKA_SPV_CLIP_UNSUPPORTED) {
+                vka_shader_clip_refusal(sh[0]->key, sh[1] ? sh[1]->key : 0, vsi.reason[0] ? vsi.reason : (vst == VKA_SPV_CLIP_ERROR ? "vs_inspect_error" : "vs_clip_unsupported"));
+                return 0;
+            }
+            if (vst == VKA_SPV_CLIP_SUPPORTED) {
+                uint64_t vkey = sh[0]->key, fkey = sh[1] ? sh[1]->key : 0;
+                // Mandatory fail-closed admission guards (IC-G19 Section 4.7)
+                if (sh[2] || sh[3] || sh[4]) { vka_shader_clip_refusal(vkey, fkey, "intermediate_stage_gs_tcs_tes"); return 0; }
+                if (k->samples > 1) { vka_shader_clip_refusal(vkey, fkey, "msaa_gt_1"); return 0; }
+                if (sh[0]->inst_bind || sh[0]->memu || (vka_shader_is_variant(sh[0]) && !vka_tf_is_variant(sh[0]))) {
+                    vka_shader_clip_refusal(vkey, fkey, "unsupported_vs_variant"); return 0;
+                }
+                vka_spv_clip_info fsi;
+                memset(&fsi, 0, sizeof fsi);
+                if (sh[1]) {
+                    if (fs_ss < 0 || sh[1]->inst_bind || sh[1]->memu || (vka_shader_is_variant(sh[1]) && !vka_tf_is_variant(sh[1]))) {
+                        vka_shader_clip_refusal(vkey, fkey, "unsupported_fs_variant"); return 0;
+                    }
+                    int fst = vka_shader_clip_inspect(sh[1], &fsi);
+                    if (fst != VKA_SPV_CLIP_NONE) { vka_shader_clip_refusal(vkey, fkey, fsi.reason[0] ? fsi.reason : "fs_clip_or_error"); return 0; }
+                    if (fsi.has_early_z) { vka_shader_clip_refusal(vkey, fkey, "fs_early_fragment_tests"); return 0; }
+                    if (fsi.has_interlock) { vka_shader_clip_refusal(vkey, fkey, "fs_interlock"); return 0; }
+                    if (fsi.has_control_barrier) { vka_shader_clip_refusal(vkey, fkey, "fs_control_barrier"); return 0; }
+                    if (fsi.has_unsupported_iface) { vka_shader_clip_refusal(vkey, fkey, "fs_unsupported_iface"); return 0; }
+                }
+                uint32_t max_vo = V.props.limits.maxVertexOutputComponents / 4u;
+                uint32_t max_fi = V.props.limits.maxFragmentInputComponents / 4u;
+                uint32_t max_locs = max_vo < max_fi ? max_vo : max_fi;
+                int clip_loc = vka_spv_clip_alloc_loc(&vsi, sh[1] ? &fsi : NULL, max_locs);
+                if (clip_loc < 0) { vka_shader_clip_refusal(vkey, fkey, "no_free_varying_location"); return 0; }
+
+                char cerr[256] = "";
+                vka_clipmod_key vck = {.variant = DMSH_VK_MOD_BASE, .vin_u = k->vin_u, .vin_s = k->vin_s,
+                                       .tex_u = vs_tex_u, .tex_s = vs_tex_s,
+                                       .loc = (uint32_t)clip_loc, .plane_mask = vsi.clip_active_mask, .is_fs = 0};
+                VkShaderModule lvs = vka_shader_clip_module(sh[0], &vck, cerr, sizeof cerr);
+                if (!lvs) { vka_shader_clip_refusal(vkey, fkey, cerr[0] ? cerr : "vs_lower_failed"); return 0; }
+
+                if (!sh[1]) {
+                    if (P->ns >= 5) { vka_shader_clip_refusal(vkey, fkey, "stage_array_full"); return 0; }
+                    VkShaderModule sfs = vka_shader_clip_synth_fs((uint32_t)clip_loc, vsi.clip_active_mask, cerr, sizeof cerr);
+                    if (!sfs) { vka_shader_clip_refusal(vkey, fkey, cerr[0] ? cerr : "fs_synth_failed"); return 0; }
+                    P->ss[vs_ss].module = lvs;
+                    uint32_t n = P->ns++;
+                    P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                                 .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = sfs, .pName = "main"};
+                } else {
+                    vka_clipmod_key fck = {.variant = fs_var_eff, .fout_u = fs_fu_eff, .fout_s = fs_fsm_eff, .narrow = fs_narrow_eff,
+                                           .tex_u = fs_tex_u, .tex_s = fs_tex_s,
+                                           .loc = (uint32_t)clip_loc, .plane_mask = vsi.clip_active_mask, .is_fs = 1};
+                    VkShaderModule lfs = vka_shader_clip_module(sh[1], &fck, cerr, sizeof cerr);
+                    if (!lfs) { vka_shader_clip_refusal(vkey, fkey, cerr[0] ? cerr : "fs_inject_failed"); return 0; }
+                    P->ss[vs_ss].module = lvs;
+                    P->ss[fs_ss].module = lfs;
+                }
+                P->clip_emu_active = 1;
+            }
+        }
     }
     uint32_t nvb = 0, nva = 0, nvd = 0;
     if (k->vin_static) {
@@ -654,19 +746,52 @@ void vka_pso_builds_log(void) {
 }
 // The whole pipeline (optimized), with creation feedback (core in 1.3) for the line of a slow one: whether the pipeline cache had it and each stage's share. how: NULL = on the
 // frame path (counted as the frame's), else where it was made (" in the background", " (prewarm)")
+static unsigned clip_diag_pipeline(uint64_t vs, uint64_t fs, const char *path) {
+    if (!vka_clip_diag_target(vs, fs) || !VKA_ENV("DM_VK_CLIP_DIAG", 0)) return 0;
+    static _Atomic unsigned calls;
+    unsigned id = atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed) + 1;
+    if (id > 48) return 0;
+    VLOG("[clip-diag] pipeline=%u path=%s enter vs=%016llx fs=%016llx",
+         id, path, (unsigned long long)vs, (unsigned long long)fs);
+    return id;
+}
+
 static VkPipeline full_pipeline(pstate *P, vka_shader *const sh[VKA_NSTAGE], const char *how) {
+    const vka_shader *pre0 = P->mesh ? sh[7] : sh[0];
+    int no_fb = (V.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY && pre0 && pre0->key == UINT64_C(0x206f0c6f284f21e1) && P->ns == 1 && VKA_ENV("DM_VK_PSO_NO_FEEDBACK", 0));
     VkPipelineCreationFeedback fb_all = {0}, fb_st[5]; memset(fb_st, 0, sizeof fb_st);
-    VkPipelineCreationFeedbackCreateInfo fbi = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pNext = P->ci.pNext, .pPipelineCreationFeedback = &fb_all,
+    VkGraphicsPipelineCreateInfo ci = P->ci;
+    VkPipelineCreationFeedbackCreateInfo fbi = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pNext = ci.pNext, .pPipelineCreationFeedback = &fb_all,
                                                 .pipelineStageCreationFeedbackCount = P->ns, .pPipelineStageCreationFeedbacks = fb_st};
-    P->ci.pNext = &fbi;
+    if (!no_fb) ci.pNext = &fbi;
     uint64_t t0 = now_ns();
     VkPipeline p = VK_NULL_HANDLE;
-    const vka_shader *pre0 = P->mesh ? sh[7] : sh[0];
     int bslot = build_begin("whole graphics pipeline", pre0 ? pre0->key : 0, sh[1] ? sh[1]->key : 0);
-    VkResult r = vk.vkCreateGraphicsPipelines(V.dev, g_pc, 1, &P->ci, NULL, &p);
+    VkPipelineCache pc_use = (VKA_ENV("DM_VK_PCACHE_NULL", 0) && pre0 && pre0->key == UINT64_C(0x206f0c6f284f21e1) && P->ns == 1) ? VK_NULL_HANDLE : g_pc;
+    if (__builtin_expect(g_vka_crumb_on, 0)) {
+        uint32_t sf[5] = {0}, rsg = 0, spec = 0; uint64_t mods[5] = {0};
+        for (uint32_t i = 0; i < P->ns && i < 5; i++) {
+            sf[i] = (uint32_t)P->ss[i].stage; mods[i] = (uint64_t)P->ss[i].module;
+            if (P->ss[i].pNext) rsg |= 1u << i;
+            if (P->ss[i].pSpecializationInfo) spec |= 1u << i;
+        }
+        vka_crumb_tag(pre0 ? pre0->key : 0, sh[1] ? sh[1]->key : 0, 0, 0, 0);
+        vka_crumb_set_gfx(P->ns, sf, mods, rsg, spec, P->ri.colorAttachmentCount, (const uint32_t *)P->cf,
+                          (uint32_t)P->ri.depthAttachmentFormat, (uint32_t)P->ri.stencilAttachmentFormat,
+                          (uint32_t)P->ms.rasterizationSamples, (uint32_t)P->ia.topology,
+                          P->vi.vertexBindingDescriptionCount || P->vi.vertexAttributeDescriptionCount ? 1u : 0u,
+                          0u, P->dy.dynamicStateCount, P->bs.attachmentCount, (uint64_t)ci.renderPass,
+                          ci.subpass, (uint64_t)pc_use, (uint32_t)ci.flags,
+                          ci.pNext ? (uint32_t)*(const VkStructureType *)ci.pNext : 0u);
+    }
+    if (no_fb) VLOG("[vk-nofb] %016llx: pNext=%p (sType=%u, feedback omitted)", (unsigned long long)pre0->key, ci.pNext, ci.pNext ? (unsigned)*(const VkStructureType *)ci.pNext : 0u);
+    unsigned diag = clip_diag_pipeline(pre0 ? pre0->key : 0, sh[1] ? sh[1]->key : 0, "full");
+    VkResult r = vk.vkCreateGraphicsPipelines(V.dev, pc_use, 1, &ci, NULL, &p);
+    if (diag) VLOG("[clip-diag] pipeline=%u exit result=%d handle=%p", diag, r, (void *)p);
+    vka_crumb_untag();
     build_end(bslot);
-    P->ci.pNext = fbi.pNext;
     uint64_t dns = now_ns() - t0; double ms_ = dns / 1e6;
+    if (P->clip_emu_active) vka_shader_clip_pso_record(r == VK_SUCCESS, dns, pre0 ? pre0->key : 0, sh[1] ? sh[1]->key : 0);
     pthread_mutex_lock(&g_mu);
     if (r) { p = VK_NULL_HANDLE; g_nfail++; } else { g_ngfx++; g_made++; if (!how) g_frame_made++; }
     g_create_ms += ms_; if (!how) g_create_ns += dns;   // made in the background or by prewarm: not the frame's time
@@ -766,7 +891,9 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
     if (how == LM_DISCARD) {
         VkGraphicsPipelineLibraryCreateInfoEXT li = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, .pNext = shp && (g_pre_adapt & A_NORI) ? NULL : ci->pNext, .flags = part};
         ci->pNext = &li; ci->flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | (g_pre_adapt & A_RETAIN ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : 0);
+        unsigned diag = clip_diag_pipeline(vs, fs, "gpl-part-cache-probe");   // [MALI-EXT] DM_VK_CLIP_DIAG
         VkPipeline p = VK_NULL_HANDLE; VkResult r = parts_create(pc, ci, &p);   // PEANUTS: parts_create (the in-game cache)
+        if (diag) VLOG("[clip-diag] pipeline=%u exit result=%d handle=%p", diag, r, (void *)p);
         ci->pNext = li.pNext;
         if (!r && p) { vk.vkDestroyPipeline(V.dev, p, NULL); atomic_fetch_add(&g_pcl_made, 1); return GPL_YES; }
         return VK_NULL_HANDLE;
@@ -788,7 +915,9 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
                                   | (how == LM_FETCH ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0);   // PEANUTS: LM_FETCH
     uint64_t t0 = now_ns();
     int bs = how == LM_FETCH ? -1 : build_begin(g_lib_name[kind], vs, fs);   // PEANUTS: (a fetch compiles nothing)
+    unsigned diag = clip_diag_pipeline(vs, fs, g_lib_name[kind]);   // [MALI-EXT] DM_VK_CLIP_DIAG
     VkPipeline p = VK_NULL_HANDLE; VkResult r = parts_create(shp && (g_pre_adapt & A_NOCACHE) ? VK_NULL_HANDLE : pc, ci, &p);   // PEANUTS: pc, parts_create (the in-game cache)
+    if (diag) VLOG("[clip-diag] pipeline=%u exit result=%d handle=%p", diag, r, (void *)p);
     if (bs >= 0) build_end(bs);   // PEANUTS
     ci->pNext = li.pNext;
     double ms_ = (now_ns() - t0) / 1e6;
@@ -964,7 +1093,9 @@ static VkPipeline gpl_link(pstate *P, const vka_gkey *k, int mode) {   // PEANUT
     VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &libs, .layout = P->ci.layout, .renderPass = rp};   // no LINK_TIME_OPTIMIZATION: the fast link
     uint64_t t0 = now_ns();
     int bs = build_begin("graphics pipeline (no cache)", vs_key, fs_key);
+    unsigned diag = clip_diag_pipeline(vs_key, fs_key, "gpl-link");
     VkPipeline p = VK_NULL_HANDLE; VkResult r = vk.vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p);
+    if (diag) VLOG("[clip-diag] pipeline=%u exit result=%d handle=%p", diag, r, (void *)p);
     build_end(bs);
     pthread_mutex_lock(&g_mu); g_link_ms += (now_ns() - t0) / 1e6; if (!r) { g_nlinked++; __atomic_store_n(&g_nlinked_pub, g_nlinked, __ATOMIC_RELAXED); } pthread_mutex_unlock(&g_mu);
     if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("graphics pipeline link: %d; the whole pipeline is made instead", r); return VK_NULL_HANDLE; }
@@ -1056,7 +1187,7 @@ static opt_job *g_opt_head, **g_opt_tail = &g_opt_head; static pthread_mutex_t g
 static uint64_t g_opt_waiting;
 static _Atomic int g_as_depth;   // PEANUTS: the asynchronous queue's depth (defined with the queue, below), for opt_main
 static void *opt_main(void *a) {
-    (void)a; pthread_setname_np(pthread_self(), "vk-psopt"); vka_fp_host("vk-psopt");
+    (void)a; pthread_setname_np(pthread_self(), "vk-psopt"); vka_fp_host("vk-psopt"); vka_cpu_pin_bg();
     // Under the game's threads, as the prewarm and asynchronous threads: nothing waits for an optimized pipeline (its linked one draws meanwhile). Before 2026-11-10 it kept
     // the priority of the thread that queued its first job: nice 10 when that was an asynchronous thread, but the replay thread's -8 without DM_VK_PSO_ASYNC (the default),
     // so every optimized compile (60-130 ms each on Turnip) competed with the recording and the game's threads for a core
@@ -1519,7 +1650,7 @@ static void sw_tf_make(uint32_t t) {
 }
 // PEANUTS end
 static void *pw_main(void *a) {
-    (void)a; pthread_setname_np(pthread_self(), "vk-prewarm"); vka_fp_host("vk-prewarm");
+    (void)a; pthread_setname_np(pthread_self(), "vk-prewarm"); vka_fp_host("vk-prewarm"); vka_cpu_pin_bg();
     setpriority(PRIO_PROCESS, 0, 10);   // this thread (Linux: per-thread nice), under the game's threads
     // PEANUTS: wait for the starter to publish how many threads it created.
     pthread_mutex_lock(&g_pw_start_mu); pthread_mutex_unlock(&g_pw_start_mu);
@@ -1732,7 +1863,7 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
 typedef struct { vka_shader *sh; uint64_t cost; } cw_item;
 static int cw_cmp(const void *a, const void *b) { uint64_t x = ((const cw_item *)a)->cost, y = ((const cw_item *)b)->cost; return x < y ? -1 : x > y; }
 static void *cw_main(void *a) {
-    (void)a; pthread_setname_np(pthread_self(), "vk-cswarm"); vka_fp_host("vk-cswarm");
+    (void)a; pthread_setname_np(pthread_self(), "vk-cswarm"); vka_fp_host("vk-cswarm"); vka_cpu_pin_bg();
     setpriority(PRIO_PROCESS, 0, 10);
     while (atomic_load(&g_pw_running) > 0) usleep(200000);   // the prewarm list first (its compute records are what the game met; the startup wait is theirs)
     int cap = (int)VKA_ENV_OPT("DM_VK_CS_WARM", "max", 256); if (cap < 1) return NULL;
@@ -1778,7 +1909,7 @@ static void cw_start(void) {
 }
 // PEANUTS end
 static void *as_main(void *a) {
-    (void)a; pthread_setname_np(pthread_self(), "vk-psoasync"); vka_fp_host("vk-psoasync");
+    (void)a; pthread_setname_np(pthread_self(), "vk-psoasync"); vka_fp_host("vk-psoasync"); vka_cpu_pin_bg();
     setpriority(PRIO_PROCESS, 0, 10);   // under the game's threads, as the prewarm threads: no frame waits for these builds (their draws are skipped instead)
     for (;;) {
         pause_point();
@@ -1905,7 +2036,7 @@ static int link_now_on(void) { static int v = -1; if (v < 0) v = VKA_ENV("DM_VK_
 static uint64_t prec_hash(const prec *r) {
     uint64_t h = 0;
     for (unsigned i = 0; i < r->n && i < 6; i++) h += fnv(r->md[i], 8, 1469598103934665603ull) * 0x9e3779b97f4a7c15ull;
-    h ^= fnv(&r->fs_variant, sizeof *r - offsetof(prec, fs_variant), 1469598103934665603ull) * (r->fs_variant | r->alpha_func | r->a2c | r->depth_clamp | r->poly_mode | r->vin_u | r->vin_s | (r->samples > 1) ? 1 : 0);
+    h ^= fnv(&r->fs_variant, sizeof *r - offsetof(prec, fs_variant), 1469598103934665603ull) * (r->fs_variant | r->alpha_func | r->a2c | r->depth_clamp | r->poly_mode | r->vin_u | r->vin_s | (r->samples > 1 ? 1 : 0));
     return h ? h : 1;
 }
 static int pl_add(uint64_t h) {   // 1 = new; under g_pl_mu
@@ -2159,7 +2290,7 @@ static void pg_open(void) {
     (void)!pwrite(g_pg_fd, &f, sizeof f, 0);
 }
 static void *pp_main(void *a) {
-    int me = (int)(intptr_t)a; char nm[16]; snprintf(nm, sizeof nm, "vk-psoprep%d", me); pthread_setname_np(pthread_self(), nm); vka_fp_host("vk-psoprep");
+    int me = (int)(intptr_t)a; char nm[16]; snprintf(nm, sizeof nm, "vk-psoprep%d", me); pthread_setname_np(pthread_self(), nm); vka_fp_host("vk-psoprep"); vka_cpu_pin_bg();
     for (;;) {
         uint32_t i = atomic_fetch_add(&g_pp_next, 1);
         if (i < g_pp_total && !atomic_load(&g_pp_skip) && !atomic_load(&g_pg_lowmem) && vkpg_low_mem(mem_avail_mb(), g_pg_floor)) {
@@ -2236,7 +2367,7 @@ static void pp_prepare(void) {
 typedef struct pf_job { struct pf_job *next; prec r; } pf_job;
 static pf_job *g_pf_head, **g_pf_tail = &g_pf_head; static pthread_mutex_t g_pf_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pf_cv = PTHREAD_COND_INITIALIZER;
 static void *pf_main(void *a) {
-    (void)a; pthread_setname_np(pthread_self(), "vk-psopre"); vka_fp_host("vk-psopre");
+    (void)a; pthread_setname_np(pthread_self(), "vk-psopre"); vka_fp_host("vk-psopre"); vka_cpu_pin_bg();
     setpriority(PRIO_PROCESS, 0, 10);
     for (;;) {
         pause_point();
@@ -2357,7 +2488,9 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
         if (filled) {   // PEANUTS: filled   // (the cache-only try needs pipelineCreationCacheControl, which GPL is on with)
             P->ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             uint64_t t0 = now_ns();
+            unsigned diag = clip_diag_pipeline(sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, "full-cache-probe");
             VkResult r = vk.vkCreateGraphicsPipelines(V.dev, g_pc, 1, &P->ci, NULL, &p);
+            if (diag) VLOG("[clip-diag] pipeline=%u exit result=%d handle=%p", diag, r, (void *)p);
             uint64_t dns = now_ns() - t0;
             if (r != VK_SUCCESS) p = VK_NULL_HANDLE;
             pthread_mutex_lock(&g_mu);
@@ -2436,7 +2569,9 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
             P->ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             uint64_t t0 = now_ns();
             int bs = build_begin("graphics pipeline (cache probe)", 0, 0);
+            unsigned diag = clip_diag_pipeline(sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, "full-cache-probe");
             VkResult r = vk.vkCreateGraphicsPipelines(V.dev, g_pc, 1, &P->ci, NULL, &p);
+            if (diag) VLOG("[clip-diag] pipeline=%u exit result=%d handle=%p", diag, r, (void *)p);
             build_end(bs);
             P->ci.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             uint64_t dns = now_ns() - t0;
@@ -2560,7 +2695,7 @@ static kmap g_cs = {.klen = sizeof(ckey)};
 // and one waiting 16.6 s in its first battle without a seed (2026-11-21). The lane waits while the phone has less than DM_VK_CS_LANE mem=<MiB> (default 1024) available
 static as_job *g_cq_head; static pthread_mutex_t g_cq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cq_cv = PTHREAD_COND_INITIALIZER;
 static void *cq_main(void *a) {
-    (void)a; pthread_setname_np(pthread_self(), "vk-cslane"); vka_fp_host("vk-cslane");
+    (void)a; pthread_setname_np(pthread_self(), "vk-cslane"); vka_fp_host("vk-cslane"); vka_cpu_pin_bg();
     setpriority(PRIO_PROCESS, 0, 10);
     uint32_t mem_mb = (uint32_t)VKA_ENV_OPT("DM_VK_CS_LANE", "mem", 1024);
     for (;;) {
@@ -2687,7 +2822,7 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
         r = VK_ERROR_FEATURE_NOT_PRESENT; over = 1;
         static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("compute program %016llx takes %u bytes of shared memory, the device at most %u: not made, its dispatches are skipped (the first 16 are logged; the count is in the pipeline line)", (unsigned long long)cs->key, cs->e->shared, smax);
     } else if (!csm) { r = VK_ERROR_INITIALIZATION_FAILED; }
-    else { int bs = build_begin("compute pipeline", cs->key, 0); r = vk.vkCreateComputePipelines(V.dev, g_pc, 1, &ci, NULL, &p); build_end(bs); }
+    else { int bs = build_begin("compute pipeline", cs->key, 0); vka_crumb_tag(cs->key, 0, umask, smask, fmask); r = vk.vkCreateComputePipelines(V.dev, g_pc, 1, &ci, NULL, &p); vka_crumb_untag(); build_end(bs); }
     pthread_mutex_lock(&g_mu);
     if (over) { p = VK_NULL_HANDLE; g_ncs_over++; } else if (r) { p = VK_NULL_HANDLE; g_nfail++; } else { g_ncs++; g_made++; if (!prewarm && !async) g_frame_made++; }
     { uint64_t dns = now_ns() - t0; g_create_ms += dns / 1e6; if (!prewarm && !async) g_create_ns += dns; }

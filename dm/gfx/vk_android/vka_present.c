@@ -15,6 +15,7 @@
 #include "vka_present_rot.h"
 #include "vka_present_fsr.h"
 #include "vka_present_crt.h"   // PEANUTS: the CRT look
+#include "vka_present_grade.h" // PEANUTS: the colour grade
 #include "vka_present_sgsr.h"  // PEANUTS: SGSR 1 as the present's scaling step
 #if __has_include("game_profile.h")
 #include "game_profile.h"
@@ -97,7 +98,39 @@ void vka_guest_end_wsi(void) {
 enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
 static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
-static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; } g_fr[NFRAME];
+static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; VkQueryPool sr_qp; int sr_has_ts; } g_fr[NFRAME];
+static struct {
+    PFN_vkCreateQueryPool q_create; PFN_vkDestroyQueryPool q_destroy;
+    PFN_vkCmdResetQueryPool q_reset; PFN_vkCmdWriteTimestamp q_ts; PFN_vkGetQueryPoolResults q_res;
+    int q_inited;
+    int algo, in_w, in_h, out_w, out_h, passes;
+    double gpu_ms_ema, cpu_ms_ema, sharp;
+    uint64_t vram_bytes, last_log_ns;
+    _Atomic int pub_algo, pub_in_w, pub_in_h, pub_sr_w, pub_sr_h, pub_out_w, pub_out_h, pub_passes;
+    _Atomic float pub_gpu_ms, pub_cpu_ms;
+} g_sr_diag;
+static void sr_q_init(void) {
+    if (g_sr_diag.q_inited) return;
+    g_sr_diag.q_inited = 1;
+    g_sr_diag.q_create = (PFN_vkCreateQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCreateQueryPool");
+    g_sr_diag.q_destroy = (PFN_vkDestroyQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkDestroyQueryPool");
+    g_sr_diag.q_reset = (PFN_vkCmdResetQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCmdResetQueryPool");
+    g_sr_diag.q_ts = (PFN_vkCmdWriteTimestamp)vk.vkGetDeviceProcAddr(V.dev, "vkCmdWriteTimestamp");
+    g_sr_diag.q_res = (PFN_vkGetQueryPoolResults)vk.vkGetDeviceProcAddr(V.dev, "vkGetQueryPoolResults");
+}
+int nxhost_sr_stats(char *out, int cap) {
+    if (!out || cap <= 0) return 0;
+    int a = atomic_load(&g_sr_diag.pub_algo);
+    if (a == 0) return snprintf(out, (size_t)cap, "Render: %dx%d | SR: OFF | Present: %dx%d",
+                                atomic_load(&g_sr_diag.pub_in_w), atomic_load(&g_sr_diag.pub_in_h),
+                                atomic_load(&g_sr_diag.pub_out_w), atomic_load(&g_sr_diag.pub_out_h)) > 0;
+    return snprintf(out, (size_t)cap, "Render: %dx%d | SR: %s ->%dx%d %.2fms (%dP) | Out: %dx%d",
+                    atomic_load(&g_sr_diag.pub_in_w), atomic_load(&g_sr_diag.pub_in_h),
+                    a == 1 ? "FSR1" : "SGSR1",
+                    atomic_load(&g_sr_diag.pub_sr_w), atomic_load(&g_sr_diag.pub_sr_h),
+                    atomic_load(&g_sr_diag.pub_gpu_ms), atomic_load(&g_sr_diag.pub_passes),
+                    atomic_load(&g_sr_diag.pub_out_w), atomic_load(&g_sr_diag.pub_out_h)) > 0;
+}
 static VkCommandPool g_ppool; static unsigned g_fi;
 static uint64_t g_refresh_ns, g_last_desired, g_drawable_ns;
 static uint64_t g_fg_acq_ns, g_fg_gpu_ns;   // PEANUTS(upstream-candidate): present-thread only: swapchain acquire and game GPU-fence waits over one game frame
@@ -122,7 +155,11 @@ static int rot_rotates(VkSurfaceTransformFlagBitsKHR t) { return t == VK_SURFACE
 static int rot_quarter(VkSurfaceTransformFlagBitsKHR t) { return t == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR || t == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR; }
 static int stretch_wanted(void) { return VKA_ENV("DM_VK_STRETCH", 0) != 0; }   // Game settings › Display: Stretch to screen
 static int picture_size(void) { return vka_fit_size(VKA_ENV("DM_VK_PICTURE_SIZE", 100)); }   // the in-game panel's Picture size, % of the fitted (or stretched) size
-static int rot_wanted(void) { return VKA_ENV("DM_VK_PRETRANSFORM", 1) != 0; }   // live: a change makes a new swapchain (present_one)
+// Live: a change makes a new swapchain (present_one). Default off on ARM proprietary: rot_copy into a
+// pre-rotated swapchain left a fixed 16 px black band (one TBDR tile row at display Y=400..415 on 1220-tall
+// panels) on Mali-G720 while the window texture (ctl screenshot) was clean; identity + compositor rotation
+// presents without the band. DM_VK_PRETRANSFORM=1 restores pre-rotation for A/B.
+static int rot_wanted(void) { return VKA_ENV("DM_VK_PRETRANSFORM", V.drv.is_arm_prop ? 0 : 1) != 0; }
 // rk's functions, loaded once for the rotated copy and the FSR passes: 1 = loaded
 static int rk_load(void) {
     static int ok = -1;
@@ -218,7 +255,7 @@ int vka_swap_rb(void) {
 // The letterboxed picture [dx, dx + dw) x [dy, dy + dh) of the display (what the user sees, g_ext turned back by g_pre) from the texture's crop, drawn into swapchain image idx
 // turned by g_pre: the preTransform is the turn applied to the content before presentation, so ROTATE_90 draws the picture a quarter turn clockwise, and the display's
 // (u, v) lands on the image's (s, t) = (1 - v, u); ROTATE_180 on (1 - u, 1 - v), ROTATE_270 on (v, 1 - u). The vertex shader maps the viewport's own (0..1) position to
-// texture coordinates with m and t
+// texture coordinates with m and t. On ARM proprietary, rot_wanted() defaults off (see there): this path left a 16 px black band on Mali-G720.
 static void rot_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, int ok, int cx, int cy, int cw, int ch, int dx, int dy, int dw, int dh, int linear) {
     if (!rot_ready(g_swap_fmt)) return;
     vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -269,7 +306,42 @@ static void rot_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, 
 static struct { int state; VkFormat fmt; VkPipeline easu, rcas, easu_sc; VkPipelineLayout lay; VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet set[NFRAME][2]; VkSampler samp;
                 VkImage mid[NFRAME]; VkDeviceMemory mem[NFRAME]; VkImageView view[NFRAME]; uint32_t mw[NFRAME], mh[NFRAME]; } g_fsr;
 static int g_sgsr_failed;   // PEANUTS: SGSR 1's pipeline could not be made (sgsr_ready): DM_VK_PRESENT_SGSR then falls back to FSR 1, the upscale the SGSR 1 choice had before
-static int fsr_wanted(void) { return VKA_ENV("DM_VK_FSR", 0) != 0 || (g_sgsr_failed && VKA_ENV("DM_VK_PRESENT_SGSR", 0) != 0); }   // PEANUTS: the fallback
+static int sr_mode_env(void) {
+    const char *m = getenv("DM_VK_SR_MODE");
+    if (m && *m) return atoi(m);
+    if (VKA_ENV("DM_VK_PRESENT_SGSR", 0) != 0) return 2;
+    if (VKA_ENV("DM_VK_FSR", 0) != 0) return 1;
+    return 0;
+}
+static int fsr_wanted(void) { int m = sr_mode_env(); return m == 1 || (g_sgsr_failed && m == 2); }
+static int sr_target_env(void) { return VKA_ENV("DM_VK_SR_TARGET", 0); }   /* 0=Screen, 1=Game Native (1.0x) */
+static int sr_bypass_native(int cw, int ch, int sr_w, int sr_h) {
+    return sr_w <= cw && sr_h <= ch;
+}
+static struct { VkImage img[NFRAME]; VkDeviceMemory mem[NFRAME]; VkImageView view[NFRAME]; uint32_t w[NFRAME], h[NFRAME]; VkFormat fmt[NFRAME]; } g_sr_nat;
+static void sr_nat_free(unsigned k) {
+    if (g_sr_nat.view[k]) vk.vkDestroyImageView(V.dev, g_sr_nat.view[k], NULL);
+    if (g_sr_nat.img[k]) vk.vkDestroyImage(V.dev, g_sr_nat.img[k], NULL);
+    if (g_sr_nat.mem[k]) vk.vkFreeMemory(V.dev, g_sr_nat.mem[k], NULL);
+    g_sr_nat.view[k] = VK_NULL_HANDLE; g_sr_nat.img[k] = VK_NULL_HANDLE; g_sr_nat.mem[k] = VK_NULL_HANDLE; g_sr_nat.w[k] = g_sr_nat.h[k] = 0;
+}
+static int sr_nat_mid(unsigned k, uint32_t w, uint32_t h, VkFormat fmt) {
+    if (g_sr_nat.img[k] && g_sr_nat.w[k] == w && g_sr_nat.h[k] == h && g_sr_nat.fmt[k] == fmt) return 1;
+    sr_nat_free(k);
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &g_sr_nat.img[k]);
+    VkMemoryRequirements mr = {0}; if (!r) vk.vkGetImageMemoryRequirements(V.dev, g_sr_nat.img[k], &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+    if (!r && ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &g_sr_nat.mem[k]);
+    if (!r) r = vk.vkBindImageMemory(V.dev, g_sr_nat.img[k], g_sr_nat.mem[k], 0);
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sr_nat.img[k], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!r) r = vk.vkCreateImageView(V.dev, &vi, NULL, &g_sr_nat.view[k]);
+    if (r) { sr_nat_free(k); return 0; }
+    g_sr_nat.w[k] = w; g_sr_nat.h[k] = h; g_sr_nat.fmt[k] = fmt;
+    return 1;
+}
 static VkPipeline fsr_pipe_lay(const uint32_t *frag, size_t fsize, VkFormat fmt, VkPipelineLayout lay, const char *what);
 #define fsr_pipe(frag, fsize, fmt) fsr_pipe_lay(frag, fsize, fmt, g_fsr.lay, "FSR")
 // A covering-triangle pipeline (fsr.vert) with one fragment shader that writes its target as it is, for the layout lay (the FSR passes, the CRT look). PEANUTS: lay and what
@@ -531,11 +603,72 @@ static int crt_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, i
     return 1;
 }
 
+// ---------- The colour grade: brightness, contrast, saturation (vka_present_grade.h, grade/grade.frag) ---------- PEANUTS
+// DM_VK_GRADE=<brightness>,<contrast>,<saturation> (live; the launcher's Display › Brightness / Contrast / Saturation; neutral 1,1,1 = off, nothing is drawn and nothing costs).
+// With the SGSR 1 upscaler the grade is part of its one pass (sgsr_present.frag's G); with no shader scaling step (the blit or the rotated copy) it is one extra
+// pass of this file's own (grade_copy, one bilinear sample per pixel, the rotated copy's place); the CRT look and FSR 1 keep their own picture (not graded)
+static int grade_get(float g[3]) {
+    g[0] = g[1] = g[2] = 1.0f;
+    const char *s = getenv("DM_VK_GRADE");
+    if (!s || sscanf(s, "%f,%f,%f", &g[0], &g[1], &g[2]) < 3) { g[0] = g[1] = g[2] = 1.0f; return 0; }
+    static const float lo[3] = {0.5f, 0.5f, 0.0f}, hi[3] = {1.6f, 1.6f, 2.0f};
+    for (int i = 0; i < 3; i++) g[i] = g[i] < lo[i] ? lo[i] : g[i] > hi[i] ? hi[i] : g[i];
+    return fabsf(g[0] - 1.0f) > 0.004f || fabsf(g[1] - 1.0f) > 0.004f || fabsf(g[2] - 1.0f) > 0.004f;
+}
+static struct { int state; VkFormat fmt; VkPipeline pipe; VkPipelineLayout lay; VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet set[NFRAME]; VkSampler samp; } g_grd;
+static int grade_ready(VkFormat fmt) {
+    if (g_grd.state > 0 && g_grd.fmt == fmt) return 1;
+    if (g_grd.state < 0) return 0;
+    if (!g_grd.state) {
+        if (!rk_load()) { g_grd.state = -1; return 0; }
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 20 * sizeof(uint32_t)};   // grade.frag's P: m, t, size, uv, G
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NFRAME};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = NFRAME, .poolSizeCount = 1, .pPoolSizes = &ps};
+        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                  .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.25f};
+        VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &g_grd.dsl);
+        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_grd.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+        if (!r) r = rk.vkCreatePipelineLayout(V.dev, &li, NULL, &g_grd.lay);
+        if (!r) r = vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &g_grd.pool);
+        VkDescriptorSetLayout dsls[NFRAME]; for (int i = 0; i < NFRAME; i++) dsls[i] = g_grd.dsl;
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_grd.pool, .descriptorSetCount = NFRAME, .pSetLayouts = dsls};
+        if (!r) r = vk.vkAllocateDescriptorSets(V.dev, &ai, g_grd.set);
+        if (!r) r = vk.vkCreateSampler(V.dev, &si, NULL, &g_grd.samp);
+        if (r) { VRED("grade: descriptor set, layout or sampler: %d; the picture is shown ungraded", r); g_grd.state = -1; return 0; }
+    }
+    if (g_grd.pipe) { vka_queue_idle(); rk.vkDestroyPipeline(V.dev, g_grd.pipe, NULL); g_grd.pipe = VK_NULL_HANDLE; }   // a new swapchain format: no pass in flight
+    if (!(g_grd.pipe = fsr_pipe_lay(vka_grade_frag, sizeof vka_grade_frag, fmt, g_grd.lay, "grade"))) { g_grd.state = -1; return 0; }
+    g_grd.state = 1; g_grd.fmt = fmt;
+    VLOG("colour grade on (DM_VK_GRADE)");
+    return 1;
+}
+// As crt_copy: the crop drawn into the letterbox of swapchain image idx with the grade g; 0 = nothing recorded (the texture has no view to sample)
+static int grade_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, int cx, int cy, int cw, int ch, int dx, int dy, int dw, int dh, const float g[3]) {
+    static const VkComponentMapping swz_rb = {.r = VK_COMPONENT_SWIZZLE_B, .g = VK_COMPONENT_SWIZZLE_G, .b = VK_COMPONENT_SWIZZLE_R, .a = VK_COMPONENT_SWIZZLE_A};
+    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL);
+    if (!src) { VRED_ONCE("grade: window texture serial %llu (format %#x) has no view to sample: shown ungraded", (unsigned long long)im->serial, im->d.format); return 0; }
+    vka_barrier(cb);   // the replay's writes to the window texture (earlier submissions, in submission order)
+    VkDescriptorImageInfo ii = {g_grd.samp, src, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_grd.set[k], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vk.vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
+    int m[6]; VkViewport v; letterbox_turn(dx, dy, dw, dh, &v, m);
+    float tw = (float)im->w, th = (float)im->h, uv[4] = {cx / tw, cy / th, cw / tw, ch / th};
+    if (vka_present_origin_ll()) { uv[1] = (cy + ch) / th; uv[3] = -uv[3]; }
+    uint32_t pc[20];
+    memcpy(&pc[0], m, sizeof m);
+    float f[14] = {(float)dw, (float)dh, uv[0], uv[1], uv[2], uv[3], g[0], g[1], g[2], 0, 0, 0, 0, 0};
+    memcpy(&pc[6], f, sizeof f);
+    onepass_draw(cb, idx, g_grd.pipe, g_grd.lay, g_grd.set[k], pc, sizeof pc, &v);
+    return 1;
+}
+
 // ---------- SGSR 1: the picture scaled up into the letterbox with Qualcomm's Snapdragon Game Super Resolution 1 (vka_present_sgsr.h, sgsr/sgsr_present.frag) ---------- PEANUTS
 // DM_VK_PRESENT_SGSR=1 (live; the launcher's Upscaler "SGSR 1") replaces the blit, the rotated copy or FSR when the picture is scaled up: one full-screen pass (a bilinear
 // sample, and on edges four gathers), its own sharpening, no intermediate image. Below the CRT look, above FSR. Qualcomm's shader is BSD-3-Clause (the notice in the source)
 static struct { int state; VkFormat fmt; VkPipeline pipe; VkPipelineLayout lay; VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet set[NFRAME]; VkSampler samp; } g_sgp;
-static int sgsr_wanted(void) { return VKA_ENV("DM_VK_PRESENT_SGSR", 0) != 0; }
+static int sgsr_wanted(void) { return sr_mode_env() == 2; }
 // The layout, sets and sampler once, the pipeline per swapchain format: 1 = ready. A failure is logged once and leaves the present's own scaling
 static int sgsr_ready(VkFormat fmt) {
     if (g_sgp.state > 0 && g_sgp.fmt == fmt) return 1;
@@ -581,8 +714,97 @@ static int sgsr_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, 
     uint32_t pc[20];
     memcpy(&pc[0], m, sizeof m);
     float f[14] = {(float)dw, (float)dh, uv[0], uv[1], uv[2], uv[3], 1.0f / tw, 1.0f / th, tw, th, 0, 0, 0, 0};
+    float gr[3]; if (grade_get(gr)) { f[10] = gr[0]; f[11] = gr[1]; f[12] = gr[2]; f[13] = 1.0f; }   // PEANUTS: the colour grade rides on this pass (sgsr_present.frag's G)
     memcpy(&pc[6], f, sizeof f);
     onepass_draw(cb, idx, g_sgp.pipe, g_sgp.lay, g_sgp.set[k], pc, sizeof pc, &v);
+    return 1;
+}
+static int sgsr_copy_nat(VkCommandBuffer cb, unsigned k, vka_img *im, int cx, int cy, int cw, int ch, int sr_w, int sr_h) {
+    static const VkComponentMapping swz_rb = {.r = VK_COMPONENT_SWIZZLE_B, .g = VK_COMPONENT_SWIZZLE_G, .b = VK_COMPONENT_SWIZZLE_R, .a = VK_COMPONENT_SWIZZLE_A};
+    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL);
+    if (!src) return 0;
+    vka_barrier(cb);
+    VkDescriptorImageInfo ii = {g_sgp.samp, src, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_sgp.set[k], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vk.vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
+    int m[6] = {1, 0, 0, 1, 0, 0};
+    VkViewport v = {0, 0, (float)sr_w, (float)sr_h, 0, 1};
+    VkRect2D sc = {{0, 0}, {(uint32_t)sr_w, (uint32_t)sr_h}};
+    float tw = (float)im->w, th = (float)im->h, uv[4] = {cx / tw, cy / th, cw / tw, ch / th};
+    if (vka_present_origin_ll()) { uv[1] = (cy + ch) / th; uv[3] = -uv[3]; }
+    uint32_t pc[20];
+    memcpy(&pc[0], m, sizeof m);
+    float f[14] = {(float)sr_w, (float)sr_h, uv[0], uv[1], uv[2], uv[3], 1.0f / tw, 1.0f / th, tw, th, 0, 0, 0, 0};
+    memcpy(&pc[6], f, sizeof f);
+    vka_img_barrier(cb, g_sr_nat.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sr_nat.view[k], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = sc, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    vk.vkCmdBeginRendering(cb, &ri);
+    rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_sgp.pipe);
+    rk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_sgp.lay, 0, 1, &g_sgp.set[k], 0, NULL);
+    rk.vkCmdPushConstants(cb, g_sgp.lay, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+    rk.vkCmdSetViewport(cb, 0, 1, &v);
+    rk.vkCmdSetScissor(cb, 0, 1, &sc);
+    rk.vkCmdDraw(cb, 3, 1, 0, 0);
+    vk.vkCmdEndRendering(cb);
+    vka_img_barrier(cb, g_sr_nat.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return 1;
+}
+static int fsr_copy_nat(VkCommandBuffer cb, unsigned k, vka_img *im, int cx, int cy, int cw, int ch, int sr_w, int sr_h) {
+    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, NULL);
+    if (!src) return 0;
+    vka_barrier(cb);
+    VkDescriptorImageInfo ii[2] = {{g_fsr.samp, src, VK_IMAGE_LAYOUT_GENERAL}, {g_fsr.samp, g_fsr.view[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fsr.set[k][0], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[0]},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fsr.set[k][1], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[1]}};
+    vk.vkUpdateDescriptorSets(V.dev, 2, w, 0, NULL);
+    float sx = (float)cw / sr_w, sy = (float)ch / sr_h, rw = 1.0f / im->w, rh = 1.0f / im->h;
+    float easu[16] = {sx, sy, 0.5f * sx - 0.5f + cx, 0.5f * sy - 0.5f + cy, rw, rh, rw, -rh, -rw, 2 * rh, rw, 2 * rh, 0, 4 * rh, 0, 0};
+    if (vka_present_origin_ll()) { easu[1] = -sy; easu[3] = cy + ch - 0.5f * sy - 0.5f; }
+    uint32_t pc[16]; for (int i = 0; i < 16; i++) pc[i] = fsr_bits(easu[i]);
+    VkViewport v = {0, 0, (float)sr_w, (float)sr_h, 0, 1}; VkRect2D sc = {{0, 0}, {(uint32_t)sr_w, (uint32_t)sr_h}};
+    if (VKA_ENVF("DM_VK_FSR_SHARP", 0.25) < 0 && g_fsr.easu_sc) {
+        vka_img_barrier(cb, g_sr_nat.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo cd = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sr_nat.view[k], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingInfo rd = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = sc, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &cd};
+        vk.vkCmdBeginRendering(cb, &rd);
+        rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.easu_sc);
+        rk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.lay, 0, 1, &g_fsr.set[k][0], 0, NULL);
+        rk.vkCmdPushConstants(cb, g_fsr.lay, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+        rk.vkCmdSetViewport(cb, 0, 1, &v); rk.vkCmdSetScissor(cb, 0, 1, &sc);
+        rk.vkCmdDraw(cb, 3, 1, 0, 0);
+        vk.vkCmdEndRendering(cb);
+        vka_img_barrier(cb, g_sr_nat.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        return 1;
+    }
+    vka_img_barrier(cb, g_fsr.mid[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_fsr.view[k], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = sc, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    vk.vkCmdBeginRendering(cb, &ri);
+    rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.easu);
+    rk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.lay, 0, 1, &g_fsr.set[k][0], 0, NULL);
+    rk.vkCmdPushConstants(cb, g_fsr.lay, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+    rk.vkCmdSetViewport(cb, 0, 1, &v); rk.vkCmdSetScissor(cb, 0, 1, &sc);
+    rk.vkCmdDraw(cb, 3, 1, 0, 0);
+    vk.vkCmdEndRendering(cb);
+    vka_img_barrier(cb, g_fsr.mid[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    double st = VKA_ENVF("DM_VK_FSR_SHARP", 0.25); float con = st < 0 ? 0.0f : (float)pow(2.0, -st);
+    uint32_t rpc[16] = {fsr_bits(con), 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    vka_img_barrier(cb, g_sr_nat.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo cb2 = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sr_nat.view[k], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri2 = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = sc, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &cb2};
+    vk.vkCmdBeginRendering(cb, &ri2);
+    rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.rcas);
+    rk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.lay, 0, 1, &g_fsr.set[k][1], 0, NULL);
+    rk.vkCmdPushConstants(cb, g_fsr.lay, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof rpc, rpc);
+    rk.vkCmdSetViewport(cb, 0, 1, &v); rk.vkCmdSetScissor(cb, 0, 1, &sc);
+    rk.vkCmdDraw(cb, 3, 1, 0, 0);
+    vk.vkCmdEndRendering(cb);
+    vka_img_barrier(cb, g_sr_nat.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return 1;
 }
 // PEANUTS end
@@ -804,7 +1026,7 @@ static int swap_create(void) {
     g_swap = sw; g_swap_fmt = pick.format; g_ext = ext; g_pre = pre; g_sview_fsr = fsr_wanted();
     g_nimg = MAXIMG; vk.vkGetSwapchainImagesKHR(V.dev, sw, &g_nimg, g_simg);
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    if (rot_rotates(pre) || vka_swap_rb()) rot_ready(pick.format);
+    rot_ready(pick.format);
     for (uint32_t i = 0; i < g_nimg; i++) {
         vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_sdone[i]);
         {   // the rotated copy, the FSR passes and the overlay (ovl_draw) draw into the swapchain image
@@ -847,13 +1069,29 @@ static uint64_t g_pq_in, g_pq_read, g_pq_done, g_pq_fill;   // tickets: reserved
 // limiter and the vsync event read the period through g_panel_ns (vka_panel_tick below), and the statistics line reads the counters: atomics, no lock
 static vkpanel g_panel; static vkgrid g_grid;
 static _Atomic uint64_t g_panel_ns, g_panel_seed;
-static _Atomic uint32_t g_grid_timed, g_grid_late, g_grid_presents;
-static void pres_note(uint64_t n, double t) { if (!n) return; g_pres[n % PRING].n = n; g_pres[n % PRING].t = t; }
+static _Atomic uint32_t g_grid_timed, g_grid_late, g_grid_presents, g_grid_consec_late, g_grid_consec_late_max;
+static void pres_note(uint64_t n, double t) { if (!n || (n & 0x80000000ull)) return; g_pres[n % PRING].n = n; g_pres[n % PRING].t = t; }
+static int g_fg_on;   // frame generation on (present thread): its generated frames follow the panel's refresh (vka_framegen.c), so the refresh is read on while it runs
+static uint64_t g_fg_last_act; static uint32_t g_fg_r1, g_fg_r2, g_fg_r3, g_fg_r4, g_fg_rn;
 static void timing_poll(void) {
     if (!V.display_timing || !g_swap || !vk.vkGetPastPresentationTimingGOOGLE) return;
     VkPastPresentationTimingGOOGLE pt[16]; uint32_t n = 16;
     if (vk.vkGetPastPresentationTimingGOOGLE(V.dev, g_swap, &n, pt) < 0) return;
-    for (uint32_t i = 0; i < n; i++) pres_note(pt[i].presentID, pt[i].actualPresentTime / 1e9);
+    for (uint32_t i = 0; i < n; i++) {
+        pres_note(pt[i].presentID, pt[i].actualPresentTime / 1e9);
+        if (g_fg_on && pt[i].actualPresentTime) {
+            if (g_fg_last_act && pt[i].actualPresentTime > g_fg_last_act && g_panel.period) {
+                uint64_t r = (pt[i].actualPresentTime - g_fg_last_act + g_panel.period / 2) / g_panel.period;
+                if (r <= 1) g_fg_r1++; else if (r == 2) g_fg_r2++; else if (r == 3) g_fg_r3++; else g_fg_r4++;
+                if (++g_fg_rn == 300) {
+                    VLOG("[mali-diag] fg_pace: actual refreshes 1/2/3/4+ = %u/%u/%u/%u (panel %.2f Hz)",
+                         g_fg_r1, g_fg_r2, g_fg_r3, g_fg_r4, 1e9 / (double)g_panel.period);
+                    g_fg_r1 = g_fg_r2 = g_fg_r3 = g_fg_r4 = g_fg_rn = 0;
+                }
+            }
+            g_fg_last_act = pt[i].actualPresentTime;
+        }
+    }
     // PEANUTS: raw driver feedback, correlated by present ID with the request below and SurfaceFlinger frame history. Disabled outside diagnosis.
     if (VKA_ENV("DM_VK_PRESENT_TRACE", 0)) for (uint32_t i = 0; i < n; i++)
         VLOG("present trace shown id=%u desired=%llu actual=%llu earliest=%llu margin=%llu poll=%llu",
@@ -903,7 +1141,6 @@ static void frame_rate(double period) {
     g_fps_set = fps; g_refresh_n = 1;   // the panel may switch within a few frames
 }
 void vka_present_rates(int *fps, double *hz) { if (fps) *fps = g_fps_set; if (hz) *hz = g_refresh_ns ? 1e9 / (double)g_refresh_ns : 0; }   // the pace line (vka_perf.c)
-static int g_fg_on;   // frame generation on (present thread): its generated frames follow the panel's refresh (vka_framegen.c), so the refresh is read on while it runs
 static void refresh_poll(void) {
     if (!V.display_timing || !vk.vkGetRefreshCycleDurationGOOGLE) return;
     // After a window frame rate change every 30 presents until 300; with frame generation on also every 240 after that (the panel may change on its own: LTPO, thermal)
@@ -943,11 +1180,25 @@ static int present_one(const pq_item *it) {
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_ppool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}; VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vk.vkAllocateCommandBuffers(V.dev, &ai, &g_fr[k].cb); vk.vkCreateFence(V.dev, &fi, NULL, &g_fr[k].fence); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_fr[k].acq);
+        sr_q_init();
+        if (g_sr_diag.q_create && V.props.limits.timestampComputeAndGraphics) {
+            VkQueryPoolCreateInfo qpi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+            g_sr_diag.q_create(V.dev, &qpi, NULL, &g_fr[k].sr_qp);
+        }
     }
     // The frame's last copy done, bounded: after a GPU hang (vka_dev.c) nothing more is presented
     VkResult rb_fw = VK_SUCCESS;   // PEANUTS: the wait's result is kept for the texture readback below (it was a variable of the loop)
     for (; !vka_hung() && (rb_fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
     if (vka_hung()) { VRED_ONCE("GPU hang: nothing more is presented"); vka_tex_drop(im); return 0; }
+    if (g_fr[k].sr_has_ts && g_fr[k].sr_qp && g_sr_diag.q_res) {
+        uint64_t ts[2] = {0, 0};
+        if (g_sr_diag.q_res(V.dev, g_fr[k].sr_qp, 0, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+            double ms = (double)(ts[1] - ts[0]) * V.props.limits.timestampPeriod / 1e6;
+            g_sr_diag.gpu_ms_ema = g_sr_diag.gpu_ms_ema > 0.0 ? (g_sr_diag.gpu_ms_ema * 0.85 + ms * 0.15) : ms;
+            atomic_store(&g_sr_diag.pub_gpu_ms, (float)g_sr_diag.gpu_ms_ema);
+        }
+        g_fr[k].sr_has_ts = 0;
+    }
     // PEANUTS: texture readback for the companion runtime (vka_readback.inc): rb is 0 unless a companion's request is queued or its copy in flight, and then this
     // present hands over the copies that rode on frame k's fence (just waited for: rb_fw says how that ended), records the queued ones below and notes their fence
     int rb = atomic_load_explicit(&vka_rb_on, memory_order_relaxed);
@@ -977,6 +1228,21 @@ static int present_one(const pq_item *it) {
     // sends the switches through DM_CTL and gives the launcher's touch mapping the same rectangle, PictureFit.rect)
     // DM_VK_PICTURE_ASPECT=<w>:<h> (live; the launcher's Aspect ratio 4:3 sets 4:3): the picture's shape on screen when it is fitted, in place of the crop's own (a native 4:3
     // mod lays its 4:3 picture out in the game's 16:9 frame: shown at 4:3 it fills a 4:3 screen and gets side bars on a 16:9 one). Stretch still fills the screen
+    // PEANUTS: DM_VK_ZOOM_FILL=<n> (live; the launcher's Screen › Proportional zoom): the picture fills the display with nothing stretched and no bars: the crop is cut in the middle to the
+    // display's own shape (the longer side of the picture loses its edges), before the fit, so every scaling step below works on the cut as it does on a crop of the game's own. 1 or 100:
+    // all the way; 2..99: that many percent of the way from the fitted picture to the filled one (a gentler zoom that still leaves narrower bars). Off with Stretch (it fills already)
+    { int zf = VKA_ENV("DM_VK_ZOOM_FILL", 0);
+      if (zf > 0 && im && !stretch_wanted() && cw > 0 && ch > 0 && eh > 0) {
+          float z = (zf == 1 || zf > 100 ? 100 : zf) / 100.0f;
+          long lhs = (long)ew * ch, rhs = (long)eh * cw;   // display shape against the crop's: ew / eh against cw / ch
+          if (lhs > rhs + rhs / 300) {   // the display is wider: the crop loses rows, top and bottom
+              int nh = (int)((float)ch - ((float)ch - (float)((long)cw * eh / ew)) * z); if (nh < 16) nh = 16;
+              cy += (ch - nh) / 2; ch = nh;
+          } else if (lhs + lhs / 300 < rhs) {   // the display is narrower: the crop loses columns, left and right
+              int nw = (int)((float)cw - ((float)cw - (float)((long)ch * ew / eh)) * z); if (nw < 16) nw = 16;
+              cx += (cw - nw) / 2; cw = nw;
+          }
+      } }
     int fw = cw; { const char *pa = getenv("DM_VK_PICTURE_ASPECT"); int aw = 0, ah = 0; if (pa && sscanf(pa, "%d:%d", &aw, &ah) == 2 && aw > 0 && ah > 0) fw = (int)((long)ch * aw / ah); }
     int fr[4]; vka_fit_rect(ew, eh, fw, ch, stretch_wanted(), picture_size(), g_place_x, g_place_y, fr);
     int dx = fr[0], dy = fr[1], dw = fr[2], dh = fr[3];
@@ -989,9 +1255,15 @@ static int present_one(const pq_item *it) {
     int blit = im && im->inited && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->f.kind == 0 && im->samples == 1 && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
     // FSR in place of the blit or the rotated copy for a picture scaled up; switched on live, the swapchain has no attachment views yet: blitted once, and the next swapchain has them.
     // A view that failed on a swapchain made for FSR is not asked for again: each present would make a new swapchain (a queue idle) and fail the same way
-    int fsr = blit > 0 && fsr_wanted() && (dw > cw || dh > ch) && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)
+    int sr_nat_mode = (sr_target_env() == 1 && im) ? 1 : 0;
+    static int g_sr_guest_w = 1280, g_sr_guest_h = 720;
+    if (im && !it->src && (int)im->w >= 1280) { g_sr_guest_w = (int)im->w; g_sr_guest_h = (int)im->h; }
+    int sr_w = sr_nat_mode ? g_sr_guest_w : dw;
+    int sr_h = sr_nat_mode ? g_sr_guest_h : dh;
+    int sr_bypass = sr_bypass_native(cw, ch, sr_w, sr_h);
+    int fsr = !sr_bypass && blit > 0 && fsr_wanted() && (sr_w > cw || sr_h > ch) && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)
               && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-    if (!fsr && fsr_wanted() && im) { static int told; if (!told++) VLOG("FSR wanted but not used: blit %d, picture %dx%d -> %dx%d, usage %#x, linear filter %d", blit, cw, ch, dw, dh,
+    if (!fsr && !sr_bypass && fsr_wanted() && im) { static int told; if (!told++) VLOG("FSR wanted but not used: blit %d, picture %dx%d -> %dx%d, usage %#x, linear filter %d", blit, cw, ch, sr_w, sr_h,
                                                                    (unsigned)im->usage, (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0); }
     if (fsr && !g_sview[idx]) {
         if (!g_sview_fsr) g_recreate = 1;
@@ -1004,15 +1276,35 @@ static int present_one(const pq_item *it) {
     if (crt_mode() && im && !crt) { static int told; if (!told++) VLOG("CRT wanted but not used: usage %#x, linear filter %d, attachment view %d", (unsigned)im->usage,
                                                                         (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0, g_sview[idx] != VK_NULL_HANDLE); }
     // PEANUTS begin: SGSR 1 for a picture scaled up (sgsr_copy), on the same conditions as FSR; a texture it cannot sample keeps the present's own path
-    int sgsr = !crt && sgsr_wanted() && im && im->inited && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->f.kind == 0 && im->samples == 1 && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)
-               && (dw > cw || dh > ch) && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) && g_sview[idx];
-    if (!crt && sgsr_wanted() && im && !sgsr && (dw > cw || dh > ch) && !g_sgsr_failed) { static int told; if (!told++) VLOG("SGSR 1 wanted but not used: picture %dx%d -> %dx%d, usage %#x, linear filter %d, attachment view %d", cw, ch, dw, dh,
+    int sgsr = !sr_bypass && !crt && sgsr_wanted() && im && im->inited && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->f.kind == 0 && im->samples == 1 && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)
+               && (sr_w > cw || sr_h > ch) && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) && g_sview[idx];
+    if (!sr_bypass && !crt && sgsr_wanted() && im && !sgsr && (sr_w > cw || sr_h > ch) && !g_sgsr_failed) { static int told; if (!told++) VLOG("SGSR 1 wanted but not used: picture %dx%d -> %dx%d, usage %#x, linear filter %d, attachment view %d", cw, ch, sr_w, sr_h,
                                                                                 (unsigned)im->usage, (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0, g_sview[idx] != VK_NULL_HANDLE); }
+    float grade_g[3]; int grade_on = !crt && !sgsr && !fsr && grade_get(grade_g) && im && im->inited && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->f.kind == 0 && im->samples == 1   // PEANUTS: the colour grade
+                                    && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) && g_sview[idx];
+    int sr_used = 0, sr_passes = 0, sr_blit_nat = 0; uint64_t sr_vram = 0; double sr_sharp = 0.0;
+    uint64_t sr_cpu_t0 = now_ns();
+    int sr_ts = !crt && ((sgsr && g_sview[idx]) || (fsr && g_sview[idx])) && g_fr[k].sr_qp && g_sr_diag.q_reset && g_sr_diag.q_ts;
+    if (sr_ts) { g_sr_diag.q_reset(cb, g_fr[k].sr_qp, 0, 2); g_sr_diag.q_ts(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fr[k].sr_qp, 0); }
     if (crt && crt_ready(g_swap_fmt) && crt_copy(cb, k, idx, im, cx, cy, cw, ch, dx, dy, dw, dh)) {
         blit = -1;
-    } else if (sgsr && sgsr_ready(g_swap_fmt) && sgsr_copy(cb, k, idx, im, cx, cy, cw, ch, dx, dy, dw, dh)) {   // PEANUTS end
-        blit = -1;
-    } else if (fsr && fsr_ready(g_swap_fmt) && fsr_mid(k, (uint32_t)dw, (uint32_t)dh) && fsr_copy(cb, k, idx, im, cx, cy, cw, ch, dx, dy, dw, dh)) {
+    } else if (sgsr && sr_nat_mode && sgsr_ready(g_swap_fmt) && rot_ready(g_swap_fmt) && sr_nat_mid(k, (uint32_t)sr_w, (uint32_t)sr_h, g_swap_fmt) && sgsr_copy_nat(cb, k, im, cx, cy, cw, ch, sr_w, sr_h)) {
+        sr_blit_nat = 1; sr_used = 2; sr_passes = 1; sr_vram = (uint64_t)NFRAME * (uint64_t)sr_w * (uint64_t)sr_h * 4ull;
+    } else if (sgsr && !sr_nat_mode && sgsr_ready(g_swap_fmt) && sgsr_copy(cb, k, idx, im, cx, cy, cw, ch, dx, dy, dw, dh)) {   // PEANUTS end
+        blit = -1; sr_used = 2; sr_passes = 1;
+    } else if (fsr && sr_nat_mode && fsr_ready(g_swap_fmt) && rot_ready(g_swap_fmt) && fsr_mid(k, (uint32_t)sr_w, (uint32_t)sr_h) && sr_nat_mid(k, (uint32_t)sr_w, (uint32_t)sr_h, g_swap_fmt) && fsr_copy_nat(cb, k, im, cx, cy, cw, ch, sr_w, sr_h)) {
+        sr_blit_nat = 1; sr_used = 1;
+        sr_sharp = VKA_ENVF("DM_VK_FSR_SHARP", 0.25);
+        int single_pass = (sr_sharp < 0.0 && g_fsr.easu_sc);
+        sr_passes = single_pass ? 1 : 2;
+        sr_vram = (uint64_t)NFRAME * (uint64_t)sr_w * (uint64_t)sr_h * 4ull * (single_pass ? 1ull : 2ull);
+    } else if (fsr && !sr_nat_mode && fsr_ready(g_swap_fmt) && fsr_mid(k, (uint32_t)dw, (uint32_t)dh) && fsr_copy(cb, k, idx, im, cx, cy, cw, ch, dx, dy, dw, dh)) {
+        blit = -1; sr_used = 1;
+        sr_sharp = VKA_ENVF("DM_VK_FSR_SHARP", 0.25);
+        int single_pass = (sr_sharp < 0.0 && g_fsr.easu_sc && (g_pre == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR || !g_pre));
+        sr_passes = single_pass ? 1 : 2;
+        sr_vram = single_pass ? 0 : (uint64_t)NFRAME * (uint64_t)dw * (uint64_t)dh * 4ull;
+    } else if (grade_on && grade_ready(g_swap_fmt) && grade_copy(cb, k, idx, im, cx, cy, cw, ch, dx, dy, dw, dh, grade_g)) {   // PEANUTS: the colour grade where nothing else scales
         blit = -1;
     } else if (rot_rotates(g_pre) || vka_swap_rb() || (ownfmt && g_sview[idx])) {
         int ok = im && im->inited && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->f.kind == 0 && im->samples == 1 && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && g_sview[idx];
@@ -1021,6 +1313,53 @@ static int present_one(const pq_item *it) {
         rot_copy(cb, k, idx, im, ok, cx, cy, cw, ch, dx, dy, dw, dh, !!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
         blit = -1;
     } else vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (sr_blit_nat) {
+        blit = -1;
+        vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sview[idx], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = {.color = {{0, 0, 0, 1}}}};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_ext}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+        vk.vkCmdBeginRendering(cb, &ri);
+        VkDescriptorImageInfo ii = {g_rot.samp[1], g_sr_nat.view[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_rot.set[k], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+        vk.vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
+        float W = (float)g_ext.width, H = (float)g_ext.height;
+        VkViewport v = {0, 0, 0, 0, 0, 1}; float a, b, c, d, e, f;
+        switch (g_pre) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:  v.x = W - (float)(dy + dh); v.y = (float)dx; v.width = (float)dh; v.height = (float)dw; a = 0; b = 1; e = 0; c = -1; d = 0; f = 1; break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: v.x = (float)dy; v.y = H - (float)(dx + dw); v.width = (float)dh; v.height = (float)dw; a = 0; b = -1; e = 1; c = 1; d = 0; f = 0; break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: v.x = W - (float)(dx + dw); v.y = H - (float)(dy + dh); v.width = (float)dw; v.height = (float)dh; a = -1; b = 0; e = 1; c = 0; d = -1; f = 1; break;
+        default:                                      v.x = (float)dx; v.y = (float)dy; v.width = (float)dw; v.height = (float)dh; a = 1; b = 0; e = 0; c = 0; d = 1; f = 0; break;
+        }
+        float pc[6] = {a, b, c, d, e, f};
+        VkRect2D sc = {{0, 0}, g_ext};
+        rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_rot.pipe);
+        rk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_rot.lay, 0, 1, &g_rot.set[k], 0, NULL);
+        rk.vkCmdPushConstants(cb, g_rot.lay, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+        rk.vkCmdSetViewport(cb, 0, 1, &v); rk.vkCmdSetScissor(cb, 0, 1, &sc);
+        rk.vkCmdDraw(cb, 3, 1, 0, 0);
+        vk.vkCmdEndRendering(cb);
+        vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
+    if (sr_ts && sr_used) { g_sr_diag.q_ts(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fr[k].sr_qp, 1); g_fr[k].sr_has_ts = 1; }
+    if (sr_used) {
+        double c_ms = (double)(now_ns() - sr_cpu_t0) / 1e6;
+        g_sr_diag.cpu_ms_ema = g_sr_diag.cpu_ms_ema > 0.0 ? (g_sr_diag.cpu_ms_ema * 0.85 + c_ms * 0.15) : c_ms;
+        atomic_store(&g_sr_diag.pub_cpu_ms, (float)g_sr_diag.cpu_ms_ema);
+    }
+    atomic_store(&g_sr_diag.pub_algo, sr_used);
+    atomic_store(&g_sr_diag.pub_in_w, cw); atomic_store(&g_sr_diag.pub_in_h, ch);
+    atomic_store(&g_sr_diag.pub_sr_w, sr_w); atomic_store(&g_sr_diag.pub_sr_h, sr_h);
+    atomic_store(&g_sr_diag.pub_out_w, dw); atomic_store(&g_sr_diag.pub_out_h, dh);
+    atomic_store(&g_sr_diag.pub_passes, sr_passes);
+    uint64_t sr_now = now_ns();
+    if (sr_used != g_sr_diag.algo || cw != g_sr_diag.in_w || ch != g_sr_diag.in_h || dw != g_sr_diag.out_w || dh != g_sr_diag.out_h || (sr_used && sr_now - g_sr_diag.last_log_ns >= 15000000000ull)) {
+        g_sr_diag.algo = sr_used; g_sr_diag.in_w = cw; g_sr_diag.in_h = ch; g_sr_diag.out_w = dw; g_sr_diag.out_h = dh;
+        g_sr_diag.passes = sr_passes; g_sr_diag.vram_bytes = sr_vram; g_sr_diag.sharp = sr_sharp; g_sr_diag.last_log_ns = sr_now;
+        VLOG("[mali-diag] sr: algo=%s in=%dx%d sr=%dx%d out=%dx%d sr_gpu=%.2fms sr_cpu=%.2fms sharp=%.2f vram=%lluKB passes=%d copies=0 bypass=%d",
+             sr_used == 1 ? "FSR1" : sr_used == 2 ? "SGSR1" : "OFF", cw, ch, sr_w, sr_h, dw, dh,
+             g_sr_diag.gpu_ms_ema, g_sr_diag.cpu_ms_ema, sr_sharp, (unsigned long long)(sr_vram / 1024ull), sr_passes, sr_bypass);
+    }
     if (blit < 0) {}
     else if (!blit || dw < ew || dh < eh) {   // the bars: dx or dy is 0 for a picture against an edge
         VkClearColorValue black = {{0, 0, 0, 1}}; VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -1109,14 +1448,26 @@ static int present_one(const pq_item *it) {
         // as in vka_fg_frame: a game on the host's 120 Hz tick held to 60 fps declares 8.3 ms, went out untimed and landed 1 and 3 refreshes apart. The lines below
         // remain for frame generation, for periods that are no whole number of refreshes, and until the grid is measured
         uint64_t grid = 0;
-        if (!g_fg_on && it->ticket && g_panel.period && VKA_ENV("DM_VK_PRESENT_GRID", 1)) {
+        if ((it->ticket || (g_fg_on && VKA_ENV("DM_VK_FG_GRID", 1))) && g_panel.period && VKA_ENV("DM_VK_PRESENT_GRID", 1)) {
             int nxhost_fps_limit_get(void) __attribute__((weak));
-            int lim = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0, late = 0; uint64_t per = period;
+            int lim = !g_fg_on && &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0, late = 0; uint64_t per = period;
             if (lim > 0 && per < 1000000000ull / (uint64_t)lim) per = 1000000000ull / (uint64_t)lim;
             // PEANUTS(upstream-candidate): honor the compositor queue deadline, not merely a future desired-present timestamp.
             uint64_t lead = VKA_ENV("DM_VK_PRESENT_DEADLINE", 1) ? atomic_load_explicit(&g_presentation_deadline, memory_order_relaxed) : 0;
+            if (g_fg_on && (it->ticket & 0x80000000ull)) lead += 4000000ull;   /* F1E: 4ms GPU headroom for ZeroFG compute before gen frame's deadline */
             grid = vkgrid_next_deadline(&g_grid, g_panel.last, g_panel.period, per, now_ns(), lead, &late);
-            if (grid) { want = grid - g_panel.period / 2; g_last_desired = 0; atomic_fetch_add_explicit(&g_grid_timed, 1, memory_order_relaxed); if (late) atomic_fetch_add_explicit(&g_grid_late, 1, memory_order_relaxed); }
+            if (grid) {
+                want = grid - g_panel.period / 2; g_last_desired = 0;
+                atomic_fetch_add_explicit(&g_grid_timed, 1, memory_order_relaxed);
+                if (late) {
+                    atomic_fetch_add_explicit(&g_grid_late, 1, memory_order_relaxed);
+                    uint32_t c = atomic_fetch_add_explicit(&g_grid_consec_late, 1, memory_order_relaxed) + 1;
+                    uint32_t mx = atomic_load_explicit(&g_grid_consec_late_max, memory_order_relaxed);
+                    while (c > mx && !atomic_compare_exchange_weak_explicit(&g_grid_consec_late_max, &mx, c, memory_order_relaxed, memory_order_relaxed)) {}
+                } else {
+                    atomic_store_explicit(&g_grid_consec_late, 0, memory_order_relaxed);
+                }
+            }
         } else g_grid.last = 0;
         if (it->ticket) atomic_fetch_add_explicit(&g_grid_presents, 1, memory_order_relaxed);
         if (grid) { }   // PEANUTS: timed above
@@ -1176,17 +1527,27 @@ static void *present_main(void *arg) {
         // PEANUTS: DM_LSFG_GEN_PREWAIT (live, default 1): a generated frame's copy carries the game frame's fence, so present_one gives it the CPU pre-wait (DM_VK_PRESENT_PREWAIT)
         // and its submission waits for that timeline value as the game frame's does. With fence 0 the copy went to the queue at once, and with host-signalled timelines the
         // driver could hold it back while Android already showed the image (black bands on the AYN Thor, gone with DM_VK_TL_HOST=0). 0: fence 0, as before
+        int show_real = vka_fg_should_present_real();
+        if (ng == 0) show_real = 1;
         int gen_pw = ng ? VKA_ENV("DM_LSFG_GEN_PREWAIT", 1) : 0;   // PEANUTS
-        for (int g = 0; g < ng; g++) { pq_item gi = it; gi.src = gen[g]; gi.has_crop = 0; gi.ticket = 0; gi.fence = gen_pw ? it.fence : 0; gi.hold = hold; vka_fps_note(present_one(&gi), 1); }   // PEANUTS: gi.fence (DM_LSFG_GEN_PREWAIT)
-        it.hold = ng ? hold : game_period;
-        int shown = present_one(&it);
+        for (int g = 0; g < ng; g++) { pq_item gi = it; gi.src = gen[g]; gi.has_crop = 0; gi.ticket = it.ticket ? (0x80000000ull | it.ticket) : 0; gi.fence = gen_pw ? it.fence : 0; gi.hold = hold; vka_fps_note(present_one(&gi), 1); }   // PEANUTS: gi.fence (DM_LSFG_GEN_PREWAIT); [MALI-EXT] generated frames keep the game ticket (bit 31) for the pacer
+        int shown = 0;
+        if (show_real) {   // [MALI-EXT] vka_fg_should_present_real: the pacer may drop the real frame and show only generated ones
+            it.hold = ng ? hold : game_period;
+            shown = present_one(&it);
+        }
         vka_tex_drop(it.pin);   // PEANUTS(upstream-candidate): the game's present's hold (vka_present_fill)
         prev_acq_ns = g_fg_acq_ns; prev_gpu_ns = g_fg_gpu_ns;   // PEANUTS(upstream-candidate)
         // The game's present already counted this frame (hle_nvn.c dump_frame calls dm_guest_frame_tick, the `[nvn] frame` count): a second tick here ran the
         // DM_KEYS / DM_REC frame count and the DM_DETCLOCK clock at twice that count on Android (GitHub issue #2462)
-        if (shown && peanuts_tick) peanuts_tick();   // PEANUTS: the companion's per-frame tick (dm/peanuts)
-        if (!shown || !V.display_timing) pres_note(it.ticket, shown ? now_ns() / 1e9 : -1);
-        vka_fps_note(shown, 0);
+        if ((shown || !show_real) && peanuts_tick) peanuts_tick();   // PEANUTS: the companion's per-frame tick (dm/peanuts)
+        if (!show_real) {   // [MALI-EXT]
+            if (!V.display_timing) pres_note(it.ticket, now_ns() / 1e9);
+            void vka_fps_note_rendered(void); vka_fps_note_rendered();
+        } else {
+            if (!shown || !V.display_timing) pres_note(it.ticket, shown ? now_ns() / 1e9 : -1);
+            vka_fps_note(shown, 0);
+        }
         pthread_mutex_lock(&g_pmu);
         if (it.ticket > g_pq_done) g_pq_done = it.ticket;
         pthread_cond_broadcast(&g_pcv);
@@ -1284,6 +1645,10 @@ void vka_panel_line(unsigned long long frame, const double *iv_ms, unsigned n, u
          frame, ref, 1000.0 / ref, p ? "measured" : seed ? "the driver's figure, not measured yet" : "not known, 60 Hz assumed", tick_ns / 1e6, src, h[1], h[2], h[3], h[4], none, gone,
          atomic_exchange_explicit(&g_grid_timed, 0, memory_order_relaxed), atomic_exchange_explicit(&g_grid_presents, 0, memory_order_relaxed), atomic_exchange_explicit(&g_grid_late, 0, memory_order_relaxed),
          VKA_ENV("DM_VK_PRESENT_GRID", 1) ? "" : " (DM_VK_PRESENT_GRID=0)", comp);
+}
+void vka_panel_late_consec(unsigned *mx) {
+    unsigned v = atomic_exchange_explicit(&g_grid_consec_late_max, 0, memory_order_relaxed);
+    if (mx) *mx = v;
 }
 // PEANUTS end
 int mtl_snap_on(void) { return 0; }

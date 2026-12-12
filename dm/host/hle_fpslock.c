@@ -8,6 +8,7 @@
 #include "hle.h"
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <math.h>
 #include <time.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -362,6 +363,7 @@ static int floor_max(const lock_t *L) {
 // Whether a row can hold cap t: its kind's rates (rate_ok), and for a floor no more vsyncs than the controller's own maximum (while that is unknown, the write waits for it)
 static int row_holds(const lock_t *L, int t) {
     if (!rate_ok(L->kind, t)) return 0;
+    if (L->kind == FPS_F32 && L->scale && (uint32_t)t < L->scale) return 0;   // PEANUTS: DDDA: the field is raised above the game's own 30, never lowered (below it only the host's pacing)
     int mx = L->kind == MIN_VSYNCS_I32 ? floor_max(L) : L->kind == STEPS_I32 ? STEPS_MAX : 0;
     return !mx || 60 / t <= mx;
 }
@@ -702,7 +704,11 @@ static void steps_tick(const lock_t *L, int r, int target, const char *src) {
     }
 }
 
+#include "../mali_ext/hle_ddda_probe.inc"   // [MALI-EXT] fscan_tick, ddda_tick: DDDA 1.0.0 research scan and wide-screen camera scale
+
 void dm_fps_lock_tick(void) {
+    fscan_tick();
+    ddda_tick();
     fps_limit_wait();
     atomic_fetch_add_explicit(&g_presents, 1, memory_order_relaxed);   // sead_rate's frame count
     if (fpslocker_tick()) return;   // PEANUTS: one engine-FPS method at a time
@@ -789,6 +795,7 @@ void dm_fps_lock_tick(void) {
             if (nlog[r] < 8) { nlog[r]++; LOG("main: %s least %u most %u → least %u most %u (%d fps; %s)", L->what, cur & 0xff, cur >> 8, want & 0xff, want >> 8, target, src); }
             continue;
         }
+        if (L->kind == FPS_F32 && L->scale && (uint32_t)target <= L->scale) continue;   // PEANUTS: FPS_F32 scale = the game's own cap: a cap at or below it leaves the field alone (DDDA)
         for (int c = 0; c < L->copies; c++) {
             uint64_t a = obj + L->field + 4 * (uint64_t)c; uint32_t cur, want; char was[16];
             if (!rd(a, &cur, sizeof cur)) break;

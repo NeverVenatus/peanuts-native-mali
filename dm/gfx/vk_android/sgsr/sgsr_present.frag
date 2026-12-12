@@ -52,6 +52,7 @@ layout(push_constant) uniform P {
     highp vec2 size;          // the letterbox in pixels (dw, dh)
     highp vec4 uv;            // texture coordinates = uv.xy + l * uv.zw
     highp vec4 ViewportInfo;  // 1 / texture width, 1 / texture height, texture width, texture height
+    highp vec4 G;             // PEANUTS: the colour grade (DM_VK_GRADE): brightness gain, contrast, saturation, 1 = on (0 = off: all zeros, the picture as scaled)
 } pc;
 layout(location = 0) out vec4 o;
 
@@ -157,5 +158,11 @@ void main()
 		color.z = clamp((color.z+deltaY),0.0,1.0);
 	}
 
+	if (pc.G.w > 0.5) {   // PEANUTS: the colour grade, as grade/grade.frag
+		vec3 c = color.xyz * pc.G.x;
+		c = (c - 0.5) * pc.G.y + 0.5;
+		c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, pc.G.z);
+		color.xyz = clamp(c, 0.0, 1.0);
+	}
 	o = vec4(color.xyz, 1.0);
 }

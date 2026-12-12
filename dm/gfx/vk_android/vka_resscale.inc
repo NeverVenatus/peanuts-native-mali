@@ -64,12 +64,12 @@ static int rs_can_locked(vka_img *im) {
     uint32_t lim = V.props.limits.maxImageDimension2D;
     if (im->mode != ST_ZERO || im->from_mem || im->track || im->vtrack || im->wt || im->is_video || im->rs || im->vpool || im->soft || im->base) no = 1;   // not GPU content alone
     else if (d->target != NVN_TEXTURE_TARGET_2D || im->layers != 1 || im->levels != 1 || im->samples != 1 || im->depth != 1 || compressed(&im->f)) no = 1;   // PEANUTS: #734
-    else if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) no = 1;
+    else if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | (VKA_ENV("DM_VK_MALI_RS_RECOVER", 1) ? 0u : NVN_TEXTURE_FLAGS_IMAGE) | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) no = 1;
     else if (!pot && d->width == d->height && !(d->width & (d->width - 1))) no = 1;                      // a power-of-two square
     else if (vkrs_dim((uint32_t)d->width, vka_rs_q) > lim || vkrs_dim((uint32_t)d->height, vka_rs_q) > lim) no = 1;
     else if (im->f.kind <= 2 && !rs_blit_ok(im->f.vk)) no = 1;                                           // a colour format without blits: no scaled copy into or out of it (an integer one blits nearest, #703)   // PEANUTS: #734
     else if (vkrs_deny_find(&g_rs_deny, (uint32_t)d->width, (uint32_t)d->height, (uint32_t)im->f.vk, (uint32_t)d->flags) >= 0) no = 1;
-    if (!no && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) no = 1;   // (remade with storage use since: a shader writes it in the texture's pixels; every swap keeps the use, so it is not asked again either)
+    if (!no && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && !VKA_ENV("DM_VK_MALI_RS_RECOVER", 1)) no = 1;   // (remade with storage use since: a shader writes it in the texture's pixels; every swap keeps the use, so it is not asked again either)
     if (no) { im->rs_no = 1; return 0; }   // (none of these changes for an image; a shape denied later is found at the next question)
     return 1;
 }
@@ -173,6 +173,14 @@ void vka_rs_stats(char *b, size_t n, double frames) {
                         "shaders made %u: %u with the fetch helper, %u with a fetch or size query and no helper",
                         (unsigned long long)s->skip, nd, (s->conv - p.conv) / frames, (s->fd_all - p.fd_all) / frames, (s->fd_none - p.fd_none) / frames, (s->fd_mixed - p.fd_mixed) / frames,
                         (unsigned)atomic_load(&vka_rs_sh[0]), (unsigned)atomic_load(&vka_rs_sh[1]), (unsigned)atomic_load(&vka_rs_sh[2]));
+    int top_why = -1; uint64_t top_cnt = 0;
+    for (int i = 0; i < RS_WHY_N; i++) if (s->down[i] > top_cnt) { top_cnt = s->down[i]; top_why = i; }
+    const char *reason = (ni == 0 && top_why >= 0) ? g_rs_short[top_why] : (ni == 0 && nd > 0 ? "shape_denied" : (ni > 0 ? "none" : "no_eligible_rt"));
+    double sp = (s->pass_s - p.pass_s) / frames, up = (s->pass_1 - p.pass_1) / frames, fp = (s->pass_forced - p.pass_forced) / frames;
+    double eff_scale = sp > 0 ? (vka_rs_q / 4.0) : (ni > 0 ? (vka_rs_q / 4.0) : 1.0);
+    double area_pct = (sp + up) > 0 ? ((sp * (vka_rs_q * vka_rs_q / 16.0) + up) / (sp + up)) * 100.0 : 100.0;
+    VLOG("res-diag: requested_scale=%.2f effective_scale=%.2f main_extent=1280x720 scaled_extent=%ux%u scaled_passes=%.1f unscaled_passes=%.1f forced_1x_passes=%.1f scaled_rt=%d deny_entries=%u pixel_area_pct=%.1f%% reason_for_scale_override=%s",
+         vka_rs_q / 4.0, eff_scale, vkrs_dim(1280, vka_rs_q), vkrs_dim(720, vka_rs_q), sp, up, fp, ni, nd, area_pct, reason);
     p = *s;
 }
 // A 1x scratch image for a texel read of a scaled image (rt_gpu): transfer use only, kept and grown; under g_rtmu, whose holder waits for its copy before returning

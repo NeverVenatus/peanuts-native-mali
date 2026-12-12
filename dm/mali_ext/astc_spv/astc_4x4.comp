@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT
+// Portable GLSL 450 ASTC 4x4 LDR Compute Encoder for ARM Mali (MaliPeanutGPT M9C-C)
+// Adapted from Lee Gao's bcn_layer (Copyright 2026 Lee Gao, MIT License)
+// Strategy B1: uint32/float portable GLSL 450 with non-4-aligned edge clamping and stride support.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    uint src_stride_px;
+    uint flags;
+} pc;
+
+layout(set = 0, binding = 0, std430) writeonly buffer DstBlocks {
+    uvec4 astc_blocks[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer SrcPixels {
+    uint src_rgba8[];
+};
+
+const uint packed_trit_data[243] = uint[243](
+    0u,   1u,   2u,   4u,   5u,   6u,   8u,   9u,   10u,  16u,  17u,  18u,  20u,  21u,  22u,
+    24u,  25u,  26u,  3u,   7u,   15u,  19u,  23u,  27u,  12u,  13u,  14u,  32u,  33u,  34u,
+    36u,  37u,  38u,  40u,  41u,  42u,  48u,  49u,  50u,  52u,  53u,  54u,  56u,  57u,  58u,
+    35u,  39u,  47u,  51u,  55u,  59u,  44u,  45u,  46u,  64u,  65u,  66u,  68u,  69u,  70u,
+    72u,  73u,  74u,  80u,  81u,  82u,  84u,  85u,  86u,  88u,  89u,  90u,  67u,  71u,  79u,
+    83u,  87u,  91u,  76u,  77u,  78u,  128u, 129u, 130u, 132u, 133u, 134u, 136u, 137u, 138u,
+    144u, 145u, 146u, 148u, 149u, 150u, 152u, 153u, 154u, 131u, 135u, 143u, 147u, 151u, 155u,
+    140u, 141u, 142u, 160u, 161u, 162u, 164u, 165u, 166u, 168u, 169u, 170u, 176u, 177u, 178u,
+    180u, 181u, 182u, 184u, 185u, 186u, 163u, 167u, 175u, 179u, 183u, 187u, 172u, 173u, 174u,
+    192u, 193u, 194u, 196u, 197u, 198u, 200u, 201u, 202u, 208u, 209u, 210u, 212u, 213u, 214u,
+    216u, 217u, 218u, 195u, 199u, 207u, 211u, 215u, 219u, 204u, 205u, 206u, 96u,  97u,  98u,
+    100u, 101u, 102u, 104u, 105u, 106u, 112u, 113u, 114u, 116u, 117u, 118u, 120u, 121u, 122u,
+    99u,  103u, 111u, 115u, 119u, 123u, 108u, 109u, 110u, 224u, 225u, 226u, 228u, 229u, 230u,
+    232u, 233u, 234u, 240u, 241u, 242u, 244u, 245u, 246u, 248u, 249u, 250u, 227u, 231u, 239u,
+    243u, 247u, 251u, 236u, 237u, 238u, 28u,  29u,  30u,  60u,  61u,  62u,  92u,  93u,  94u,
+    156u, 157u, 158u, 188u, 189u, 190u, 220u, 221u, 222u, 31u,  63u,  127u, 159u, 191u, 255u,
+    252u, 253u, 254u
+);
+
+const uint packed_unscrambler_data[240] = uint[240](
+    0u,   16u,  32u,  2u,   18u,  34u,  4u,   20u,  36u,  6u,   22u,  38u,  8u,   24u,  40u,
+    10u,  26u,  42u,  12u,  28u,  44u,  14u,  30u,  46u,  47u,  31u,  15u,  45u,  29u,  13u,
+    43u,  27u,  11u,  41u,  25u,  9u,   39u,  23u,  7u,   37u,  21u,  5u,   35u,  19u,  3u,
+    33u,  17u,  1u,   0u,   64u,  128u, 2u,   66u,  130u, 4u,   68u,  132u, 6u,   70u,  134u,
+    8u,   72u,  136u, 10u,  74u,  138u, 12u,  76u,  140u, 14u,  78u,  142u, 16u,  80u,  144u,
+    18u,  82u,  146u, 20u,  84u,  148u, 22u,  86u,  150u, 24u,  88u,  152u, 26u,  90u,  154u,
+    28u,  92u,  156u, 30u,  94u,  158u, 32u,  96u,  160u, 34u,  98u,  162u, 36u,  100u, 164u,
+    38u,  102u, 166u, 40u,  104u, 168u, 42u,  106u, 170u, 44u,  108u, 172u, 46u,  110u, 174u,
+    48u,  112u, 176u, 50u,  114u, 178u, 52u,  116u, 180u, 54u,  118u, 182u, 56u,  120u, 184u,
+    58u,  122u, 186u, 60u,  124u, 188u, 62u,  126u, 190u, 191u, 127u, 63u,  189u, 125u, 61u,
+    187u, 123u, 59u,  185u, 121u, 57u,  183u, 119u, 55u,  181u, 117u, 53u,  179u, 115u, 51u,
+    177u, 113u, 49u,  175u, 111u, 47u,  173u, 109u, 45u,  171u, 107u, 43u,  169u, 105u, 41u,
+    167u, 103u, 39u,  165u, 101u, 37u,  163u, 99u,  35u,  161u, 97u,  33u,  159u, 95u,  31u,
+    157u, 93u,  29u,  155u, 91u,  27u,  153u, 89u,  25u,  151u, 87u,  23u,  149u, 85u,  21u,
+    147u, 83u,  19u,  145u, 81u,  17u,  143u, 79u,  15u,  141u, 77u,  13u,  139u, 75u,  11u,
+    137u, 73u,  9u,   135u, 71u,  7u,   133u, 69u,  5u,   131u, 67u,  3u,   129u, 65u,  1u
+);
+
+void write_bits_fwd(inout uint block_x, inout uint block_y,
+                    inout uint bit_offset, uint value, uint count) {
+    uint clean_value = value & ((1u << count) - 1u);
+    uint bit_idx = bit_offset & 31u;
+    uint val0 = clean_value << bit_idx;
+    bool does_overflow = (bit_idx + count) > 32u;
+    uint val1 = does_overflow ? (clean_value >> ((32u - bit_idx) & 31u)) : 0u;
+
+    uint word_idx = bit_offset >> 5u;
+    if (word_idx == 0u) {
+        block_x |= val0;
+        block_y |= val1;
+    } else if (word_idx == 1u) {
+        block_y |= val0;
+    }
+    bit_offset += count;
+}
+
+void encode_trits(inout uint block_x, inout uint block_y, inout uint bit_offset,
+                  uint numbers[8], uint bits, uint count) {
+    uint mask = (1u << bits) - 1u;
+    for (uint i = 0u; i < count; i += 5u) {
+        uint group[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        for (uint j = 0u; j < 5u; ++j) {
+            if (i + j < count) {
+                group[j] = numbers[i + j];
+            }
+        }
+        uint m[5];
+        uint t[5];
+        for (uint j = 0u; j < 5u; ++j) {
+            m[j] = group[j] & mask;
+            t[j] = group[j] >> bits;
+        }
+        uint index = t[4] * 81u + t[3] * 27u + t[2] * 9u + t[1] * 3u + t[0];
+        uint packhigh = packed_trit_data[index];
+        write_bits_fwd(block_x, block_y, bit_offset, m[0], bits);
+        write_bits_fwd(block_x, block_y, bit_offset, packhigh & 3u, 2u);
+        write_bits_fwd(block_x, block_y, bit_offset, m[1], bits);
+        write_bits_fwd(block_x, block_y, bit_offset, (packhigh >> 2u) & 3u, 2u);
+        write_bits_fwd(block_x, block_y, bit_offset, m[2], bits);
+        write_bits_fwd(block_x, block_y, bit_offset, (packhigh >> 4u) & 1u, 1u);
+        write_bits_fwd(block_x, block_y, bit_offset, m[3], bits);
+        write_bits_fwd(block_x, block_y, bit_offset, (packhigh >> 5u) & 3u, 2u);
+        write_bits_fwd(block_x, block_y, bit_offset, m[4], bits);
+        write_bits_fwd(block_x, block_y, bit_offset, (packhigh >> 7u) & 1u, 1u);
+    }
+}
+
+// PEANUTS: DM_VK_MALI_ASTC_ALPHA2P (pc.flags bit 0): a block with alpha takes its own weight plane. The legacy path below gives RGB and alpha ONE shared weight along the
+// bounding box's diagonal, so an opaque texel that is darker than the block's brightest one decodes semi-transparent (BC1 punch-through, BC3 hair cards: the Chimera's
+// neck and mane): dm/tools/astc_alpha_model.py measures it, 1128 opaque texels decoded transparent in 400 BC1 punch-through blocks, 0 here. Dual plane, CCS 3 (alpha),
+// block mode 0x442 (4x4 grid, 4 levels per plane), 8 endpoint values at QUANT_48 as valhall-native's bc_to_astc.comp lays them out. RGB endpoints are on the principal axis
+// of the visible (alpha > 0) texels (a punch-through texel's black is never shown), alpha endpoints are the block's min and max.
+// The 48 levels' unquantized values (ASTC trit + 4 bits, index order of packed_unscrambler_data[0..47]); astc_alpha_model.py --emit-unq
+const uint unq48[48] = uint[48](0u, 5u, 11u, 16u, 21u, 27u, 32u, 38u, 43u, 48u, 54u, 59u, 65u, 70u, 76u, 81u, 86u, 92u, 97u, 103u, 108u, 113u, 119u, 124u, 131u, 136u, 142u, 147u, 152u, 158u, 163u, 169u, 174u, 179u, 185u, 190u, 196u, 201u, 207u, 212u, 217u, 223u, 228u, 234u, 239u, 244u, 250u, 255u);
+
+uint q48(float raw) {
+    const uint s = ((47u << 16u) + 127u) / 255u;
+    return clamp((uint(clamp(round(raw), 0.0, 255.0)) * s + 32768u) >> 16u, 0u, 47u);
+}
+
+uvec4 encode_alpha_dual_plane(in uvec4 pix[16]) {
+    vec3 rgb[16];
+    bool vis[16];
+    vec3 mean = vec3(0.0);
+    float nvis = 0.0;
+    uint amin = 255u, amax = 0u;
+    for (uint i = 0u; i < 16u; ++i) {
+        rgb[i] = vec3(pix[i].rgb);
+        vis[i] = pix[i].a > 0u;   // a fully transparent texel's colour is never seen
+        if (vis[i]) { mean += rgb[i]; nvis += 1.0; }
+        amin = min(amin, pix[i].a);
+        amax = max(amax, pix[i].a);
+    }
+    if (nvis < 0.5) {   // nothing visible: use them all
+        for (uint i = 0u; i < 16u; ++i) { vis[i] = true; mean += rgb[i]; }
+        nvis = 16.0;
+    }
+    mean /= nvis;
+    vec3 axis = vec3(1.0);
+    float best = -1.0;
+    for (uint i = 0u; i < 16u; ++i) {
+        if (!vis[i]) continue;
+        vec3 d = rgb[i] - mean;
+        float d2 = dot(d, d);
+        if (d2 > best) { best = d2; axis = d; }
+    }
+    if (dot(axis, axis) < 1e-6) axis = vec3(1.0);
+    for (uint it = 0u; it < 2u; ++it) {   // two power iterations on the covariance: the principal axis
+        vec3 acc = vec3(0.0);
+        for (uint i = 0u; i < 16u; ++i) {
+            if (!vis[i]) continue;
+            vec3 d = rgb[i] - mean;
+            acc += d * dot(d, axis);
+        }
+        float n = length(acc);
+        axis = n > 1e-4 ? acc / n : vec3(0.57735027);
+    }
+    float tv[16];
+    float tmin = 1e30, tmax = -1e30;
+    for (uint i = 0u; i < 16u; ++i) {
+        tv[i] = dot(rgb[i] - mean, axis);
+        if (vis[i]) { tmin = min(tmin, tv[i]); tmax = max(tmax, tv[i]); }
+    }
+    float span = tmax - tmin;
+    vec3 e0 = clamp(mean + tmin * axis, 0.0, 255.0);
+    vec3 e1 = clamp(mean + tmax * axis, 0.0, 255.0);
+    uvec3 q0 = uvec3(q48(e0.x), q48(e0.y), q48(e0.z));
+    uvec3 q1 = uvec3(q48(e1.x), q48(e1.y), q48(e1.z));
+    bool swap_rgb = (unq48[q1.x] + unq48[q1.y] + unq48[q1.z]) < (unq48[q0.x] + unq48[q0.y] + unq48[q0.z]);   // the decoder would take its blue contraction: swap, mirror the weights
+    if (swap_rgb) { uvec3 t = q0; q0 = q1; q1 = t; }
+    uint aspan = amax - amin;
+    uint w_lo = 0u, w_hi = 0u;
+    for (uint i = 0u; i < 16u; ++i) {
+        uint wr = span > 1e-4 ? uint(clamp(round((tv[i] - tmin) * 3.0 / span), 0.0, 3.0)) : 0u;
+        if (swap_rgb) wr = 3u - wr;
+        uint wa = aspan != 0u ? ((pix[i].a - amin) * 3u + (aspan >> 1u)) / aspan : 0u;
+        uint wbits = (wr & 3u) | ((wa & 3u) << 2u);
+        if (i < 8u) w_lo |= wbits << (4u * i); else w_hi |= wbits << (4u * (i - 8u));
+    }
+    uint vals[8] = uint[8](
+        packed_unscrambler_data[q0.x], packed_unscrambler_data[q1.x],
+        packed_unscrambler_data[q0.y], packed_unscrambler_data[q1.y],
+        packed_unscrambler_data[q0.z], packed_unscrambler_data[q1.z],
+        packed_unscrambler_data[q48(float(amin))], packed_unscrambler_data[q48(float(amax))]);
+    uvec4 blk = uvec4(0u);
+    blk.x = (0x442u & 0x7FFu) | ((12u & 0xFu) << 13u);   // dual plane, CEM 12 (RGBA direct)
+    uint off = 17u;
+    encode_trits(blk.x, blk.y, off, vals, 4u, 8u);
+    blk.y |= 3u << 30u;                                   // CCS = 3: the alpha has its own weights
+    blk.w = bitfieldReverse(w_lo);
+    blk.z = bitfieldReverse(w_hi);
+    return blk;
+}
+
+void main() {
+    uvec2 block_pos = gl_GlobalInvocationID.xy;
+    uint blocks_x = (pc.width + 3u) >> 2u;
+    uint blocks_y = (pc.height + 3u) >> 2u;
+    if (block_pos.x >= blocks_x || block_pos.y >= blocks_y) {
+        return;
+    }
+
+    uint stride = (pc.src_stride_px != 0u) ? pc.src_stride_px : pc.width;
+    uvec4 pixels[16];
+    uvec4 ep0_u = uvec4(255u);
+    uvec4 ep1_u = uvec4(0u);
+    bool use_alpha = false;
+
+    for (uint y = 0u; y < 4u; ++y) {
+        uint py = min(block_pos.y * 4u + y, pc.height - 1u);
+        uint row_off = py * stride;
+        for (uint x = 0u; x < 4u; ++x) {
+            uint px = min(block_pos.x * 4u + x, pc.width - 1u);
+            uint rgba = src_rgba8[row_off + px];
+            uvec4 p = uvec4(
+                rgba & 0xFFu,
+                (rgba >> 8u) & 0xFFu,
+                (rgba >> 16u) & 0xFFu,
+                (rgba >> 24u) & 0xFFu
+            );
+            pixels[y * 4u + x] = p;
+            ep0_u = min(ep0_u, p);
+            ep1_u = max(ep1_u, p);
+            if (p.a < 255u) {
+                use_alpha = true;
+            }
+        }
+    }
+
+    if (use_alpha && (pc.flags & 1u) != 0u) {   // PEANUTS: alpha in its own weight plane (see encode_alpha_dual_plane)
+        astc_blocks[block_pos.y * blocks_x + block_pos.x] = encode_alpha_dual_plane(pixels);
+        return;
+    }
+
+    vec4 ep0_f = vec4(ep0_u) / 255.0;
+    vec4 ep1_f = vec4(ep1_u) / 255.0;
+    vec4 dir = ep1_f - ep0_f;
+    float dir_len2 = dot(dir, dir);
+
+    uvec4 final_block = uvec4(0u);
+    const uint w_max = 15u; // QUANT_16 (quant_weight_mode = 8)
+    const uint w_max_scaled = ((w_max << 16u) + 127u) / 255u;
+
+    for (uint i = 0u; i < 16u; ++i) {
+        uint w_u8 = 0u;
+        if (dir_len2 >= 1e-6) {
+            vec4 p_f = vec4(pixels[i]) / 255.0;
+            float t = clamp(dot(p_f - ep0_f, dir) / dir_len2, 0.0, 1.0);
+            w_u8 = uint(clamp(round(t * 255.0), 0.0, 255.0));
+        }
+        uint q_w = clamp((w_u8 * w_max_scaled + 32768u) >> 16u, 0u, w_max);
+        uint rev4 = bitfieldReverse(q_w) >> 28u;
+        if (i < 8u) {
+            final_block.w |= (rev4 << (28u - 4u * i));
+        } else {
+            final_block.z |= (rev4 << (28u - 4u * (i - 8u)));
+        }
+    }
+
+    // Block mode: 4x4 weights (a=2, b=0), single plane (d=0), QUANT_16 (h=1, r=4) -> 0x242
+    const uint block_mode = 0x242u;
+    uint cem = use_alpha ? 12u : 8u; // CEM_LDR_RGBA_DIRECT : CEM_LDR_RGB_DIRECT
+    final_block.x = (block_mode & 0x7FFu) | ((cem & 0xFu) << 13u);
+
+    uint num_endpoints = use_alpha ? 8u : 6u;
+    uint ep_bits = use_alpha ? 4u : 6u;
+    uint ep_max = use_alpha ? 47u : 191u; // QUANT_48 : QUANT_192
+    uint ep_max_scaled = ((ep_max << 16u) + 127u) / 255u;
+    uint unscrambler_offset = use_alpha ? 0u : 48u;
+
+    uint quantized_endpoints[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    for (uint i = 0u; i < num_endpoints; ++i) {
+        uint raw_ep = ((i & 1u) == 0u) ? ep0_u[i >> 1u] : ep1_u[i >> 1u];
+        uint q_ep = clamp((raw_ep * ep_max_scaled + 32768u) >> 16u, 0u, ep_max);
+        quantized_endpoints[i] = packed_unscrambler_data[q_ep + unscrambler_offset];
+    }
+
+    uint fwd_offset = 17u;
+    encode_trits(final_block.x, final_block.y, fwd_offset,
+                 quantized_endpoints, ep_bits, num_endpoints);
+
+    astc_blocks[block_pos.y * blocks_x + block_pos.x] = final_block;
+}

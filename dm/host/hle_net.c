@@ -5,12 +5,21 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <time.h>
 
 HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; return RES_OK; }
 // SDK 21 (Star Fox) inlines nn::socket::Initialize(const Config &) into the game, and the service connection is this call
 HLE_FORCE("_ZN2nn6socket8internal10InitializeEi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_InitializeInternal, int n) { (void)n; return RES_OK; }
-HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) {
+    // [MALI-EXT] DM_OFFLINE=1 (DDDA Mali default, set by DddaOptions): explicit airplane/local log; behavior is already offline without DM_COOP.
+    static int once; if (!once) { once = 1;
+        const char *e = getenv("DM_OFFLINE");
+        if (e && atoi(e) != 0) LOG("nifm: DM_OFFLINE=1 airplane/local mode (IsNetworkAvailable=0, sockets ENETDOWN; no Nintendo wait)");
+        else LOG("nifm: offline by default (IsNetworkAvailable=0 without DM_COOP; set DM_OFFLINE=1 to log airplane/local)");
+    }
+    return RES_OK;
+}
 // The request is asynchronous on Horizon: SubmitNetworkRequest only hands it to the nifm service, and IsNetworkRequestOnHold stays true until the service has evaluated it, so a query
 // right after the submission finds it on hold. Pikmin 4 (Unreal Engine 4.26, main+0x203f3b0) relies on that: it starts its BCAT thread, whose Run (main+0x203f510) sets its status
 // to 2, submits, waits while on hold and sets 6 (done, offline), and only then stores status 1 itself; answered at once, a thread that ran first finished before that store, the 1 stayed,

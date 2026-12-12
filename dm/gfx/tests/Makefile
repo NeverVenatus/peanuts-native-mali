@@ -39,6 +39,11 @@ t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
 t_gpu_ts: t_gpu_ts.c ../nvn/nvn_gpu_ts.h
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+# [MALI-EXT] Mali tests (BCn alias ordering, ClipDistance emulation)
+t_vk_bc_alias: t_vk_bc_alias.c ../../mali_ext/vka_bc_alias.h
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
+t_vk_clip_emu: t_vk_clip_emu.c ../vk_android/vka_spvpatch.c ../vk_android/vka_spvpatch.h ../vk_android/vka_selftest_spv.h
+	$(CC) -std=c11 -O1 -g -Wall -Wno-unused-function -o $@ t_vk_clip_emu.c ../vk_android/vka_spvpatch.c
 t_fstep: t_fstep.c ../nvn/nvn_fstep.h
 	$(CC) -O1 -Wall -o $@ t_fstep.c -lm
 .PHONY: clean

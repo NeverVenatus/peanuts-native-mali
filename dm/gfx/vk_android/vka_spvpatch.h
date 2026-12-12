@@ -18,6 +18,8 @@ int vka_spv_gs_claim(const uint32_t *w, size_t nw, uint32_t binding, uint32_t **
 // A pixel shader's float colour outputs at the locations of umask / smask as unsigned / signed integers of their bits (each store bit-cast), for integer attachments: malloc'd
 // (*out_nw words), NULL with the reason in err (vka_spvpatch.c)
 uint32_t *vka_spv_fout_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn);
+// PEANUTS(mali-port M4B): narrow 8/16-bit integer RT masking/sign-extension (mode per loc: 1=u8, 2=u16, 3=s8, 4=s16; 3 bits per loc 0..7)
+uint32_t *vka_spv_fout_narrow(const uint32_t *w, size_t nw, uint32_t narrow_mask, size_t *out_nw, char *err, size_t errn);
 // A compute-like module's specialization constants made plain constants, SpecId spec_id taking value, when it reads a subgroup lane built-in (Qualcomm's driver reads the
 // lane as 0 in such a module that has any specialization constant): malloc'd (*out_nw words), NULL when there is nothing to do or it cannot (vka_spvpatch.c)
 uint32_t *vka_spv_spec_freeze(const uint32_t *w, size_t nw, uint32_t spec_id, uint32_t value, size_t *out_nw);
@@ -86,3 +88,62 @@ uint32_t *vka_spv_cs_img_ubo(const uint32_t *w, size_t nw,
                              vka_csimg_site *sites, int max_sites, int *nsites,
                              size_t *out_nw, char *err, size_t errn);
 // PEANUTS end
+
+// PEANUTS(mali-port IC-G19): capability-gated SPIR-V BuiltIn ClipDistance lowering (static plane 0 -> ordinary varying + fragment prologue discard).
+// Scope: static plane 0 (VKA_SPV_CLIP_SUPPORTED_PLANES), single-sample rasterization, no intermediate GS/TCS/TES, no CullDistance, no EarlyFragmentTests.
+// Known Mali-G925 r49p1 limitation (IC-G18G-R Phase D): nonfinite NaN smooth varyings are not discarded by hardware even with OpFUnordLessThan;
+// valid finite geometry and clipping coefficients are preserved without speculative NaN sanitization.
+#define VKA_SPV_CLIP_SUPPORTED_PLANES 0x01u
+
+typedef enum {
+    VKA_SPV_CLIP_ERROR = -1,      // malformed SPIR-V or inspection failure (must NOT be treated as absence of clipping)
+    VKA_SPV_CLIP_NONE = 0,        // no ClipDistance / CullDistance usage
+    VKA_SPV_CLIP_SUPPORTED = 1,   // supported static plane-0 ClipDistance writes (VS)
+    VKA_SPV_CLIP_UNSUPPORTED = 2, // unsupported ClipDistance / CullDistance layout or semantics (fail closed)
+} vka_spv_clip_status;
+
+typedef struct {
+    vka_spv_clip_status status;
+    uint32_t exec_model;          // SPIR-V ExecutionModel (~0u if missing)
+    uint32_t has_clip_cap : 1;
+    uint32_t has_cull_cap : 1;
+    uint32_t has_clip_decl : 1;
+    uint32_t has_cull_decl : 1;
+    uint32_t has_cull_use : 1;
+    uint32_t has_clip_read : 1;
+    uint32_t has_dynamic_idx : 1;
+    uint32_t has_early_z : 1;
+    uint32_t has_interlock : 1;
+    uint32_t has_control_barrier : 1;
+    uint32_t has_frag_depth : 1;
+    uint32_t has_fs_side_effects : 1;
+    uint32_t has_derivatives : 1;
+    uint32_t has_subgroups : 1;
+    uint32_t has_unsupported_iface : 1;
+    uint32_t clip_written_mask;   // static planes with any OpStore (bits 0..7)
+    uint32_t clip_active_mask;    // static planes with active writes to lower (bits 0..7)
+    uint64_t out_loc_mask;        // occupied Output locations (bits 0..63)
+    uint64_t in_loc_mask;         // occupied Input locations (bits 0..63)
+    uint8_t  out_comp_mask[64];   // per-location occupied Output component bits (bits 0..3)
+    uint8_t  in_comp_mask[64];    // per-location occupied Input component bits (bits 0..3)
+    char     reason[128];
+} vka_spv_clip_info;
+
+// Inspect a SPIR-V module for ClipDistance/CullDistance usage, interface location occupancy, and fragment semantic guards.
+vka_spv_clip_status vka_spv_clip_inspect(const uint32_t *w, size_t nw, vka_spv_clip_info *info);
+
+// Choose the lowest collision-free whole Location in [0, max_locs) given VS and optional FS inspection results; returns -1 if none fits or interfaces are unsupported.
+int vka_spv_clip_alloc_loc(const vka_spv_clip_info *vs_info, const vka_spv_clip_info *fs_info, uint32_t max_locs);
+
+// Lower supported static ClipDistance writes in vertex module w (nw words) to Output Location `loc` Component `p` (for bits in plane_mask; 0 = use inspected active mask).
+// Writes effective plane mask to *out_plane_mask if non-NULL. Returns malloc'd SPIR-V (*out_nw words), or NULL with reason in err.
+uint32_t *vka_spv_clip_lower_vs(const uint32_t *w, size_t nw, uint32_t loc, uint32_t plane_mask, uint32_t *out_plane_mask, size_t *out_nw, char *err, size_t errn);
+
+// Synthesize minimal SPIR-V 1.3 discard-only Fragment Shader reading Input Location `loc` Component `p` (for bits in plane_mask).
+// No color outputs, no FragDepth, no EarlyFragmentTests. Returns malloc'd SPIR-V (*out_nw words), or NULL with reason in err.
+uint32_t *vka_spv_clip_synth_fs(uint32_t loc, uint32_t plane_mask, size_t *out_nw, char *err, size_t errn);
+
+// Inject clipping prologue discard at the start of main() (after Function-scope OpVariables) in existing fragment module w (nw words).
+// Rejects EarlyFragmentTests, interlocks, control barriers, Clip/CullDistance reads, and colliding Input locations.
+// Returns malloc'd SPIR-V (*out_nw words), or NULL with reason in err.
+uint32_t *vka_spv_clip_inject_fs(const uint32_t *w, size_t nw, uint32_t loc, uint32_t plane_mask, size_t *out_nw, char *err, size_t errn);

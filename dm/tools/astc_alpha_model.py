@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline model of the GPU BCn -> RGBA8 -> ASTC 4x4 encoder (dm/gfx/vk_android/astc_spv/astc_4x4.comp) for blocks WITH alpha.
+"""Offline model of the GPU BCn -> RGBA8 -> ASTC 4x4 encoder (dm/mali_ext/astc_spv/astc_4x4.comp) for blocks WITH alpha.
 
 Why: the Chimera's neck and mane (Dragon's Dogma, BC1 punch-through / BC3 hair cards) showed holes with DM_VK_MALI_TEX_OUTPUT=1. This script mirrors the shader's maths
 in Python, decodes the blocks with an independent ASTC decoder (texture2ddecoder) and compares:
@@ -18,7 +18,7 @@ try:
 except ImportError as e:   # pragma: no cover
     sys.exit("astc_alpha_model: %s (pip install numpy texture2ddecoder)" % e)
 
-SHADER = Path(__file__).resolve().parents[1] / "gfx" / "vk_android" / "astc_spv" / "astc_4x4.comp"
+SHADER = Path(__file__).resolve().parents[1] / "mali_ext" / "astc_spv" / "astc_4x4.comp"
 SRC = SHADER.read_text(encoding="utf-8")
 
 

@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -82,6 +83,52 @@ static void session_update(void) {   // g_mu held
     if (!g_s) g_s = H.create(H.get(), g_tid, (size_t)g_nt, g_target);
     if (!g_s) { static int n; if (n++ < 2) VRED("ADPF session of %d threads not made", g_nt); }
     else VLOG("ADPF session%s: %d threads, target %.2f ms", pipe ? " (graphics pipeline)" : "", g_nt, g_target / 1e6);
+}
+// PEANUTS (from valhall-native vka_perf.c; opt-in here): keep the background shader / pipeline compiler threads off the fastest ("prime") core(s) of a big.LITTLE or
+// tri-cluster SoC, so a compile burst does not take the core the replay or the game's render thread is on. DM_VK_COMPILER_BG_CORES (live; default 0 = off):
+// 1 = every core below the top max frequency, 2 = only the lowest-frequency tier. The cores' tiers come from cpufreq's cpuinfo_max_freq; with one tier (or no cpufreq) nothing is
+// done. The mask goes on the calling thread only, through the raw syscall (the 64-CPU mask needs no cpu_set_t)
+static pthread_once_t g_bg_pin_once = PTHREAD_ONCE_INIT;
+static uint64_t g_bg_mask_nonprime, g_bg_mask_little;
+static int g_bg_ncpus;
+static void bg_pin_discover(void) {
+    unsigned long maxf[64] = {0}, top = 0, bot = ~0ul;
+    int n = 0;
+    for (int c = 0; c < 64; c++) {
+        char path[80];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(path, "re");
+        if (!f) continue;
+        unsigned long khz = 0;
+        if (fscanf(f, "%lu", &khz) == 1 && khz > 0) {
+            maxf[c] = khz;
+            if (khz > top) top = khz;
+            if (khz < bot) bot = khz;
+            n++;
+        }
+        fclose(f);
+    }
+    g_bg_ncpus = n;
+    if (n < 2 || top == bot) return;
+    for (int c = 0; c < 64; c++) {
+        if (!maxf[c]) continue;
+        if (maxf[c] < top) g_bg_mask_nonprime |= (1ull << c);
+        if (maxf[c] == bot) g_bg_mask_little |= (1ull << c);
+    }
+}
+void vka_cpu_pin_bg(void) {
+    int mode = VKA_ENV("DM_VK_COMPILER_BG_CORES", 0);
+    if (mode <= 0) return;
+    pthread_once(&g_bg_pin_once, bg_pin_discover);
+    uint64_t mask = mode >= 2 ? g_bg_mask_little : g_bg_mask_nonprime;
+    if (!mask) return;
+    int sel = 0;
+    for (int c = 0; c < 64; c++) if ((mask >> c) & 1ull) sel++;
+    if (!syscall(__NR_sched_setaffinity, 0, sizeof mask, &mask)) {
+        static _Atomic int logged;
+        if (!atomic_exchange(&logged, 1))
+            VLOG("compiler bg affinity: DM_VK_COMPILER_BG_CORES=%d mask=%#llx (%d/%d cores)", mode, (unsigned long long)mask, sel, g_bg_ncpus);
+    }
 }
 // The calling thread takes part in frames: into the session (once)
 void vka_perf_thread(int nice) {

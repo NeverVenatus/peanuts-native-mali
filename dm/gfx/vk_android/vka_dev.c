@@ -13,6 +13,7 @@
 #include "vka_tlsig.h"
 #include "vk_android.h"   // PEANUTS: vka_guest_enabled
 #include "vka_auto.h"
+#include "vka_crumb.h"
 _Static_assert(VKA_DRV_QCOM == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && VKA_DRV_TURNIP == VK_DRIVER_ID_MESA_TURNIP, "vka_auto.h driver IDs");
 
 // One "[auto] KEY=value because driver_id=N (name)" line for each automatic default by driver this device takes (vka_auto.h), once per run at device creation; a switch
@@ -199,7 +200,9 @@ static int init_once(void) {
     if (vk.vkEnumeratePhysicalDevices(V.inst, &npd, pd) < 0 || !npd) { VRED("no Vulkan physical device"); return 0; }
     V.pd = pd[0];
     vk.vkGetPhysicalDeviceProperties(V.pd, &V.props); vk.vkGetPhysicalDeviceMemoryProperties(V.pd, &V.memp);
-    if (V.props.apiVersion < VK_API_VERSION_1_3) { VRED("device %s is Vulkan %u.%u: the replay needs 1.3", V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion)); return 0; }
+    if (V.props.apiVersion < VK_API_VERSION_1_1) { VRED("device %s is Vulkan %u.%u: the replay needs at least 1.1", V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion)); return 0; }
+    const int dev_v12 = V.props.apiVersion >= VK_API_VERSION_1_2;
+    const int dev_v13 = V.props.apiVersion >= VK_API_VERSION_1_3;
     uint32_t nq = 0; vk.vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nq, NULL);
     VkQueueFamilyProperties *qp = calloc(nq ? nq : 1, sizeof *qp); vk.vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nq, qp);
     V.qf = UINT32_MAX; for (uint32_t i = 0; i < nq && V.qf == UINT32_MAX; i++) if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) V.qf = i;
@@ -229,10 +232,16 @@ static int init_once(void) {
     if (placed) dext[ndext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     int x_fd = has_ext(de, nde, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     if (x_fd) dext[ndext++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    int x_host = has_ext(de, nde, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    if (x_host) dext[ndext++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    int x_ahb = has_ext(de, nde, "VK_ANDROID_external_memory_android_hardware_buffer");
     if (V.display_timing) dext[ndext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
     // PEANUTS: a game that imports EGL may share GL textures with NVN (hle_nvn.c GL interop, vka_gl.c): their AHardwareBuffers are imported as images. Other games leave it off
     V.gl_ahb = dm_game_imports("eglGetDisplay") && has_ext(de, nde, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) && has_ext(de, nde, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
     if (V.gl_ahb) { dext[ndext++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME; dext[ndext++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME; }
+    // PEANUTS: DM_VK_MALI_AHB_ALIAS=1 (opt-in, vka_fd_alias.h): the same two extensions, for the AHardwareBuffer guest-memory alias (probed after the device exists)
+    int x_qff = has_ext(de, nde, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME), ahb_alias_ext = 0;
+    if (!V.gl_ahb && vka_ahb_enabled() && x_ahb && x_qff) { ahb_alias_ext = 1; dext[ndext++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME; dext[ndext++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME; }
     if (dm_game_imports("eglGetDisplay")) VLOG("the game imports EGL: GL textures shared with NVN through AHardwareBuffers %s", V.gl_ahb ? "on" : "off (the driver lacks VK_ANDROID_external_memory_android_hardware_buffer or VK_EXT_queue_family_foreign)");
     // The draw path (vka_draw.c): each one optional, with a fallback when absent
     int x_push = has_ext(de, nde, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME), x_vin = has_ext(de, nde, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
@@ -247,7 +256,9 @@ static int init_once(void) {
     if (x_rob) dext[ndext++] = x_rob;
     if (x_i8) dext[ndext++] = x_i8;
     if (x_div) dext[ndext++] = x_div;
-    int x_gpl = has_ext(de, nde, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(de, nde, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+    int ext_gpl = has_ext(de, nde, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    int khr_gpl = has_ext(de, nde, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+    int x_gpl = ext_gpl && khr_gpl;
     if (x_gpl) { dext[ndext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME; dext[ndext++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME; }
     int mesh_ext = has_ext(de, nde, VK_EXT_MESH_SHADER_EXTENSION_NAME); const char *mesh_env = getenv("DM_VK_MESH");   // restart only: the device's extensions
     // Qualcomm's own driver takes NVN2 mesh draws through compute (vka_memu) by default, not its VK_EXT_mesh_shader: its mesh pipelines draw foliage wrong, a depth-only
@@ -289,6 +300,19 @@ static int init_once(void) {
     if (x_cr) dext[ndext++] = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
     V.mem_budget = has_ext(de, nde, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);   // the image heap's budget, for the texture cache's limit (vka_tex.c img_limit_update)
     if (V.mem_budget) dext[ndext++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+    // M10B-2: Vulkan 1.1 / 1.2 KHR/EXT fallbacks for features promoted in 1.2 / 1.3
+    int x_tl12 = !dev_v12 && has_ext(de, nde, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    int x_il12 = !dev_v12 && has_ext(de, nde, VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME);
+    int x_drvp = !dev_v12 && has_ext(de, nde, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
+    int x_dyn13 = !dev_v13 && has_ext(de, nde, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    int x_eds1 = !dev_v13 && has_ext(de, nde, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    int x_eds2 = !dev_v13 && has_ext(de, nde, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+    if (x_tl12) dext[ndext++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+    if (x_il12) dext[ndext++] = VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME;
+    if (x_drvp) dext[ndext++] = VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME;
+    if (x_dyn13) dext[ndext++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+    if (x_eds1) dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+    if (x_eds2) dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME;
     free(de);
 
     // Every feature the device has, but robustness and capture-replay (they cost and nothing needs them); the shader side takes what it needs from the same device
@@ -306,6 +330,12 @@ static int init_once(void) {
     VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT ffbd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceImageCompressionControlFeaturesEXT ficc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};   // PEANUTS: raw views without UBWC
     VkPhysicalDeviceConditionalRenderingFeaturesEXT fcr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};   // PEANUTS: DM_VK_RC_GPU (vka_exec.c)
+    // [MALI-EXT] Vulkan 1.1 / 1.2 drivers (stock Mali): timeline, imageless framebuffer, dynamic rendering and extended dynamic state through their extensions
+    VkPhysicalDeviceTimelineSemaphoreFeatures ftl12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+    VkPhysicalDeviceImagelessFramebufferFeatures fil12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES};
+    VkPhysicalDeviceDynamicRenderingFeatures fdyn13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feds1 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     void *chain = placed ? &fmp : NULL;
 #define LINK(on, st) if (on) { (st).pNext = chain; chain = &(st); }
     struct { VkStructureType sType; void *pNext; VkBool32 queuePerfHint; } fph = {(VkStructureType)1000302001};   // VkPhysicalDeviceQueuePerfHintFeaturesQCOM (not in the NDK's headers yet)
@@ -315,13 +345,25 @@ static int init_once(void) {
     LINK(x_fbl, ffbl) LINK(x_fbl, ffbd)   // PEANUTS: feedback loops (vka_draw.c)
     LINK(x_icc, ficc)   // PEANUTS: raw views without UBWC (vka_tex.c)
     LINK(x_cr, fcr)   // PEANUTS: DM_VK_RC_GPU (vka_exec.c)
+    LINK(x_tl12, ftl12) LINK(x_il12, fil12) LINK(x_dyn13, fdyn13) LINK(x_eds1, feds1) LINK(x_eds2, feds2)   // [MALI-EXT]
 #undef LINK
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = chain};
-    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
-    VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12};
+    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = dev_v13 ? (void *)&f13 : chain};
+    VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = dev_v12 ? (void *)&f12 : (dev_v13 ? (void *)&f13 : chain)};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11};
     vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
-    f2.features.robustBufferAccess = VK_FALSE; f13.robustImageAccess = VK_FALSE;
+    const VkBool32 clip_supported = f2.features.shaderClipDistance, cull_supported = f2.features.shaderCullDistance;
+    const VkBool32 gpl_supported = fgpl.graphicsPipelineLibrary;
+    int mali_robust = 0;
+    if (pdr0.driverID == VK_DRIVER_ID_ARM_PROPRIETARY) {
+        const char *re = getenv("DM_VK_MALI_ROBUST_ACCESS");
+        mali_robust = (re && *re) ? (atoi(re) > 0 || !strcmp(re, "true")) : 1;
+    } else if (pdr0.driverID == VK_DRIVER_ID_MESA_PANVK) {
+        const char *re = getenv("DM_VK_MALI_ROBUST_ACCESS");
+        mali_robust = (re && *re) ? (atoi(re) > 0 || !strcmp(re, "true")) : 0;   // M10B-3: PanVK does not need proprietary robustBufferAccess default
+    }
+    f2.features.robustBufferAccess = mali_robust && f2.features.robustBufferAccess ? VK_TRUE : VK_FALSE;
+    f13.robustImageAccess = VK_FALSE;
     f12.bufferDeviceAddressCaptureReplay = VK_FALSE; f12.bufferDeviceAddressMultiDevice = VK_FALSE;
     frob.robustBufferAccess2 = VK_FALSE; frob.robustImageAccess2 = VK_FALSE;   // only nullDescriptor: unbound slots read a null descriptor
     ffault.deviceFaultVendorBinary = VK_FALSE; g_fault_on = x_fault && ffault.deviceFault;   // (the vendor's binary dump: not read)
@@ -332,12 +374,16 @@ static int init_once(void) {
     V.divisor = x_div && fdiv.vertexAttributeInstanceRateDivisor; V.logic_op = f2.features.logicOp; V.dual_src = f2.features.dualSrcBlend; V.geom = f2.features.geometryShader;
     V.tess = f2.features.tessellationShader; V.depth_clamp = f2.features.depthClamp; V.fill_lines = f2.features.fillModeNonSolid; V.depth_bias_clamp = f2.features.depthBiasClamp;
     V.multi_vp = f2.features.multiViewport; V.a2c = 1; V.vstores = f2.features.vertexPipelineStoresAndAtomics; V.fstores = f2.features.fragmentStoresAndAtomics; V.mesh = x_mesh && fmesh.meshShader; V.task = V.mesh && fmesh.taskShader;
-    if (!f12.timelineSemaphore || !f13.dynamicRendering) { VRED("the device lacks timeline semaphores (%d) or dynamic rendering (%d)", f12.timelineSemaphore, f13.dynamicRendering); return 0; }
+    const int has_tl = dev_v12 ? (f12.timelineSemaphore != 0) : (x_tl12 && ftl12.timelineSemaphore);
+    const int has_eds = dev_v13 || (x_eds1 && feds1.extendedDynamicState && x_eds2 && feds2.extendedDynamicState2);
+    V.dyn_rp = (dev_v13 ? f13.dynamicRendering : (x_dyn13 && fdyn13.dynamicRendering)) ? 1 : 0;
+    if (!has_tl) { VRED("init failed: device lacks timeline semaphores (Vulkan 1.2 or VK_KHR_timeline_semaphore)"); return 0; }
+    if (!has_eds) { VRED("init failed: device lacks extended dynamic state 1+2 (Vulkan 1.3 or VK_EXT_extended_dynamic_state{,2})"); return 0; }
     fxfb.geometryStreams = VK_FALSE; V.xfb = x_xfb && fxfb.transformFeedback;   // PEANUTS: transform feedback (vka_tf.c): captures of stream 0 only
     V.fb_loop = x_fbl && ffbl.attachmentFeedbackLoopLayout && ffbd.attachmentFeedbackLoopDynamicState;   // PEANUTS: feedback loops (vka_draw.c)
     V.comp_ctl = x_icc && ficc.imageCompressionControl;   // PEANUTS: raw views without UBWC (vka_tex.c)
     fcr.inheritedConditionalRendering = VK_FALSE; V.cond_render = x_cr && fcr.conditionalRendering;   // PEANUTS: DM_VK_RC_GPU (vka_exec.c; no secondary command buffers)
-    V.imageless = f12.imagelessFramebuffer;   // (enabled with the rest of f12)
+    V.imageless = dev_v12 ? (f12.imagelessFramebuffer != 0) : (x_il12 && fil12.imagelessFramebuffer);   // [MALI-EXT] (Classic RP falls back to conventional VkFramebuffer if 0)
     V.draw_count = f12.drawIndirectCount;
     V.minmax = f12.samplerFilterMinmax;   // (enabled with the rest of f12)
     V.bda = f12.bufferDeviceAddress; V.uab = f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingPartiallyBound && f12.runtimeDescriptorArray;
@@ -347,9 +393,52 @@ static int init_once(void) {
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = ndext, .ppEnabledExtensionNames = dext};
     void vka_kgsl_before(int has_ext), vka_kgsl_after(int has_hint); vka_kgsl_before(x_ph);   // the kernel contexts the device's queue gets (the KGSL floor below)
     if ((r = vk.vkCreateDevice(V.pd, &dci, NULL, &V.dev))) { VRED("vkCreateDevice %d", r); return 0; }
+    V.clip_dist = (clip_supported && f2.features.shaderClipDistance && V.props.limits.maxClipDistances > 0) ? 1 : 0;
+    {
+        const char *ce = getenv("DM_VK_MALI_CLIP_EMU");
+        int want = (ce && *ce) ? (atoi(ce) > 0 || !strcmp(ce, "true")) : 0; // IC-G19: default 0 (opt-in until regression gates pass)
+        V.clip_emu = (!V.clip_dist && want) ? 1 : 0;
+        VLOG("[clip-emu] native_clip=%d (adv=%u en=%u max=%u) env=%d effective=%d (DM_VK_MALI_CLIP_EMU=0/1, restart)",
+             V.clip_dist, (unsigned)clip_supported, (unsigned)f2.features.shaderClipDistance,
+             (unsigned)V.props.limits.maxClipDistances, want, V.clip_emu);
+    }
+    if (VKA_ENV("DM_VK_CLIP_DIAG", 0)) {
+        VLOG("[clip-diag] device driver_id=%u name=%s driver_info=%s vendor=%#x gpu=%#x api=%#x version=%#x",
+             (unsigned)pdr0.driverID, V.props.deviceName, pdr0.driverInfo, V.props.vendorID, V.props.deviceID, V.props.apiVersion, V.props.driverVersion);
+        VLOG("[clip-diag] advertised clip=%u cull=%u gpl_feature=%u gpl_feature_queried=%u ext_gpl=%u khr_pipeline_library=%u; enabled clip=%u cull=%u gpl_feature=%u gpl_extensions=%u",
+             clip_supported, cull_supported, gpl_supported, (unsigned)x_gpl, (unsigned)ext_gpl, (unsigned)khr_gpl,
+             f2.features.shaderClipDistance, f2.features.shaderCullDistance, x_gpl ? fgpl.graphicsPipelineLibrary : 0u, (unsigned)x_gpl);
+        VLOG("[clip-diag] limits clip=%u cull=%u combined=%u vertex_out=%u fragment_in=%u",
+             V.props.limits.maxClipDistances, V.props.limits.maxCullDistances, V.props.limits.maxCombinedClipAndCullDistances,
+             V.props.limits.maxVertexOutputComponents, V.props.limits.maxFragmentInputComponents);
+    }
 #define D(f) vk.f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f);
     VKA_DEVICE_FNS(D)
 #undef D
+    if (!dev_v13) {
+        if (!vk.vkCmdBeginRendering && x_dyn13) {
+            vk.vkCmdBeginRendering = (PFN_vkCmdBeginRendering)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBeginRenderingKHR");
+            vk.vkCmdEndRendering = (PFN_vkCmdEndRendering)vk.vkGetDeviceProcAddr(V.dev, "vkCmdEndRenderingKHR");
+            if (!vk.vkCmdBeginRendering || !vk.vkCmdEndRendering) V.dyn_rp = 0;
+        }
+        if (!vk.vkCmdBindVertexBuffers2) vk.vkCmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBindVertexBuffers2EXT");
+        if (!vk.vkCmdSetCullMode) vk.vkCmdSetCullMode = (PFN_vkCmdSetCullMode)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetCullModeEXT");
+        if (!vk.vkCmdSetFrontFace) vk.vkCmdSetFrontFace = (PFN_vkCmdSetFrontFace)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetFrontFaceEXT");
+        if (!vk.vkCmdSetPrimitiveTopology) vk.vkCmdSetPrimitiveTopology = (PFN_vkCmdSetPrimitiveTopology)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetPrimitiveTopologyEXT");
+        if (!vk.vkCmdSetDepthTestEnable) vk.vkCmdSetDepthTestEnable = (PFN_vkCmdSetDepthTestEnable)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetDepthTestEnableEXT");
+        if (!vk.vkCmdSetDepthWriteEnable) vk.vkCmdSetDepthWriteEnable = (PFN_vkCmdSetDepthWriteEnable)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetDepthWriteEnableEXT");
+        if (!vk.vkCmdSetDepthCompareOp) vk.vkCmdSetDepthCompareOp = (PFN_vkCmdSetDepthCompareOp)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetDepthCompareOpEXT");
+        if (!vk.vkCmdSetDepthBoundsTestEnable) vk.vkCmdSetDepthBoundsTestEnable = (PFN_vkCmdSetDepthBoundsTestEnable)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetDepthBoundsTestEnableEXT");
+        if (!vk.vkCmdSetStencilTestEnable) vk.vkCmdSetStencilTestEnable = (PFN_vkCmdSetStencilTestEnable)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetStencilTestEnableEXT");
+        if (!vk.vkCmdSetStencilOp) vk.vkCmdSetStencilOp = (PFN_vkCmdSetStencilOp)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetStencilOpEXT");
+        if (!vk.vkCmdSetDepthBiasEnable) vk.vkCmdSetDepthBiasEnable = (PFN_vkCmdSetDepthBiasEnable)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetDepthBiasEnableEXT");
+        if (!vk.vkCmdSetRasterizerDiscardEnable) vk.vkCmdSetRasterizerDiscardEnable = (PFN_vkCmdSetRasterizerDiscardEnable)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetRasterizerDiscardEnableEXT");
+        if (!vk.vkCmdSetPrimitiveRestartEnable) vk.vkCmdSetPrimitiveRestartEnable = (PFN_vkCmdSetPrimitiveRestartEnable)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetPrimitiveRestartEnableEXT");
+        if (!vk.vkCmdSetCullMode || !vk.vkCmdSetDepthBiasEnable || !vk.vkCmdBindVertexBuffers2) {
+            VRED("init failed: extended dynamic state entry points unavailable on Vulkan < 1.3");
+            return 0;
+        }
+    }
     if (!fm5.maintenance5) vk.vkCmdBindIndexBuffer2KHR = NULL;   // PEANUTS: bounded draw ranges
     else if (core_m5) vk.vkCmdBindIndexBuffer2KHR = (PFN_vkCmdBindIndexBuffer2KHR)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBindIndexBuffer2");
     VLOG("bounded index buffer bindings: %s", vk.vkCmdBindIndexBuffer2KHR ? (core_m5 ? "core 1.4" : "KHR_maintenance5") : "unavailable");
@@ -359,6 +448,7 @@ static int init_once(void) {
          x_fbl ? "extensions without the features" : fbl_env && !strcmp(fbl_env, "0") ? "off (DM_VK_FB_LOOP=0)" : "not on this device");
     fp_wrap_compiles();
     vka_shader_pfb_hook();   // (over the FPCR wrapper: the module it makes is the rewritten one)
+    vka_crumb_init();
     if (!vk.vkMapMemory2KHR) vk.vkMapMemory2KHR = (PFN_vkMapMemory2KHR)vk.vkGetDeviceProcAddr(V.dev, "vkMapMemory2");   // core in 1.4
     if (!vk.vkUnmapMemory2KHR) vk.vkUnmapMemory2KHR = (PFN_vkUnmapMemory2KHR)vk.vkGetDeviceProcAddr(V.dev, "vkUnmapMemory2");
     if (!vk.vkMapMemory2KHR || !vk.vkUnmapMemory2KHR) V.placed = V.placed_range = 0;
@@ -370,6 +460,48 @@ static int init_once(void) {
         char why[160]; V.fd_alias = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, why, sizeof why);
         VLOG("exported guest memory alias: %s (%s; DM_VK_FD_ALIAS=0: off)", V.fd_alias ? "on" : "unavailable", why);
     }
+    // PEANUTS: AHardwareBuffer alias (zero-copy guest memory on a driver without placed maps or a mappable OPAQUE_FD export). Opt-in; exclusive with the Mali staging mode, which
+    // stays the fallback (and says so) whenever any step of the probe fails
+    if (!V.placed && !V.fd_alias && vka_ahb_enabled()) {
+        char why[160];
+        if (!x_ahb || !(x_qff && (V.gl_ahb || ahb_alias_ext))) VLOG("AHardwareBuffer guest memory alias: unavailable (the driver lacks VK_ANDROID_external_memory_android_hardware_buffer or VK_EXT_queue_family_foreign); Mali staging stays in charge");
+        else if (vka_ahb_probe(&vk, V.pd, V.dev, &V.memp, V.bda, why, sizeof why)) { V.fd_alias = 2; VLOG("AHardwareBuffer guest memory alias: on (%s; DM_VK_MALI_AHB_ALIAS=0: off)", why); }
+        else VLOG("AHardwareBuffer guest memory alias: unavailable (%s); falling back to the Mali staging mode", why);
+    }
+    { const char *mali_env = getenv("DM_VK_MALI_STAGING");
+      if (V.fd_alias == 2) { V.mali_staging = 0; if (mali_env && *mali_env && (atoi(mali_env) > 0 || !strcmp(mali_env, "true"))) VLOG("DM_VK_MALI_STAGING ignored: the AHardwareBuffer alias is in use (DM_VK_MALI_AHB_ALIAS is exclusive with the staging mode)"); }
+      else if (mali_env && *mali_env) V.mali_staging = atoi(mali_env) > 0 || !strcmp(mali_env, "true");
+      else V.mali_staging = (!V.placed && !V.fd_alias && (pdr0.driverID == VK_DRIVER_ID_ARM_PROPRIETARY || pdr0.driverID == VK_DRIVER_ID_MESA_PANVK));
+      if (V.mali_staging) VLOG("Mali shadow/staging buffer mode enabled (%s)", (mali_env && *mali_env) ? "DM_VK_MALI_STAGING=1" : pdr0.driverID == VK_DRIVER_ID_MESA_PANVK ? "fallback for PanVK without placed/fd_alias" : "default for ARM Mali");
+      if (f2.features.robustBufferAccess) VLOG("Mali robustBufferAccess enabled (DM_VK_MALI_ROBUST_ACCESS=1)"); }
+    V.astc_ldr = f2.features.textureCompressionASTC_LDR ? 1 : 0;
+    V.astc_caps = 0;
+    if (V.astc_ldr && vk.vkGetPhysicalDeviceFormatProperties && vk.vkGetPhysicalDeviceImageFormatProperties) {
+        static const struct { uint32_t bit; VkFormat u, s; } k_astc[3] = {
+            {VKA_ASTC_4X4, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK},
+            {VKA_ASTC_6X6, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK},
+            {VKA_ASTC_8X8, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK},
+        };
+        const VkFormatFeatureFlags req = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                         VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        for (int i = 0; i < 3; i++) {
+            VkFormatProperties p0 = {0}, p1 = {0};
+            VkImageFormatProperties i0 = {0}, i1 = {0};
+            vk.vkGetPhysicalDeviceFormatProperties(V.pd, k_astc[i].u, &p0);
+            vk.vkGetPhysicalDeviceFormatProperties(V.pd, k_astc[i].s, &p1);
+            if ((p0.optimalTilingFeatures & req) == req && (p1.optimalTilingFeatures & req) == req &&
+                vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, k_astc[i].u, VK_IMAGE_TYPE_2D,
+                    VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &i0) == VK_SUCCESS &&
+                vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, k_astc[i].s, VK_IMAGE_TYPE_2D,
+                    VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &i1) == VK_SUCCESS) {
+                V.astc_caps |= k_astc[i].bit;
+            }
+        }
+        if (V.mali_staging)
+            VLOG("Mali ASTC LDR capabilities: feature=%d 4x4=%d 6x6=%d 8x8=%d",
+                 V.astc_ldr, !!(V.astc_caps & VKA_ASTC_4X4), !!(V.astc_caps & VKA_ASTC_6X6), !!(V.astc_caps & VKA_ASTC_8X8));
+    }
     vk.vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);
     if (x_ph && fph.queuePerfHint) V.perf_hint = (void *)vk.vkGetDeviceProcAddr(V.dev, "vkQueueSetPerfHintQCOM");
     VLOG("GPU clock floor (VK_QCOM_queue_perf_hint): %s", V.perf_hint ? "available (DM_VK_GPU_FLOOR)" : x_ph ? "extension without the feature" : "not on this device");
@@ -380,17 +512,41 @@ static int init_once(void) {
 
     VkPhysicalDeviceMapMemoryPlacedPropertiesEXT pmp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
     VkPhysicalDeviceVulkan13Properties p13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, .pNext = placed ? &pmp : NULL};
-    VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, .pNext = &p13};
+    VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, .pNext = dev_v13 ? (void *)&p13 : (placed ? (void *)&pmp : NULL)};
     VkPhysicalDevicePushDescriptorPropertiesKHR ppd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR, .pNext = &p11};
     VkPhysicalDeviceMaintenance3Properties pm3 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, .pNext = V.push_desc ? (void *)&ppd : (void *)&p11};
     VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT pgpl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT, .pNext = &pm3};
     VkPhysicalDeviceDriverProperties pdr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = x_gpl ? (void *)&pgpl : (void *)&pm3};
-    VkPhysicalDeviceMeshShaderPropertiesEXT pmesh = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT, .pNext = &pdr};
-    VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = x_mesh ? (void *)&pmesh : (void *)&pdr};
+    void *pdr_next = (dev_v12 || x_drvp) ? (void *)&pdr : (x_gpl ? (void *)&pgpl : (void *)&pm3);
+    VkPhysicalDeviceMeshShaderPropertiesEXT pmesh = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT, .pNext = pdr_next};
+    VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = x_mesh ? (void *)&pmesh : pdr_next};
     vk.vkGetPhysicalDeviceProperties2(V.pd, &p2);
     VLOG("driver: %s (%s), driver ID %d, conformance %u.%u.%u.%u, driver version %#x; %s", pdr.driverName, pdr.driverInfo, pdr.driverID, pdr.conformanceVersion.major,
          pdr.conformanceVersion.minor, pdr.conformanceVersion.subminor, pdr.conformanceVersion.patch, V.props.driverVersion, vka_driver_tag() ? "custom (DM_VK_DRIVER)" : "the system's");
     V.driver_id = (int)pdr.driverID;
+    V.drv.vendor_id = V.props.vendorID; V.drv.device_id = V.props.deviceID;
+    V.drv.driver_version = V.props.driverVersion; V.drv.api_version = V.props.apiVersion;
+    V.drv.driver_id = (int)pdr.driverID;
+    V.drv.is_arm_prop = (pdr.driverID == VK_DRIVER_ID_ARM_PROPRIETARY);
+    V.drv.is_panvk = (pdr.driverID == VK_DRIVER_ID_MESA_PANVK);
+    V.drv.is_arm_gpu = (V.props.vendorID == 0x13B5 || V.props.vendorID == 0x13B6 || V.drv.is_arm_prop || V.drv.is_panvk || strstr(V.props.deviceName, "Mali") != NULL);
+    snprintf(V.drv.driver_name, sizeof V.drv.driver_name, "%s", pdr.driverName);
+    snprintf(V.drv.driver_info, sizeof V.drv.driver_info, "%s", pdr.driverInfo);
+    if (V.drv.is_arm_prop) {
+        const char *rp = pdr.driverInfo;
+        while (*rp) {
+            if (*rp == 'r' && rp[1] >= '0' && rp[1] <= '9') {
+                char *endp = NULL;
+                long maj = strtol(rp + 1, &endp, 10);
+                if (endp && *endp == 'p' && endp[1] >= '0' && endp[1] <= '9') {
+                    V.drv.arm_major = (int)maj;
+                    V.drv.arm_minor = (int)strtol(endp + 1, NULL, 10);
+                    break;
+                }
+            }
+            rp++;
+        }
+    }
     // PEANUTS: DM_VK_TU_FLUSHALL=1 (a game option) has the launcher put TU_DEBUG=flushall in the environment (GameActivity.settingsEnv): say what Turnip got
     if (getenv("DM_VK_TU_FLUSHALL") && V.driver_id == VK_DRIVER_ID_MESA_TURNIP) VLOG("DM_VK_TU_FLUSHALL: TU_DEBUG=%s", getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "(unset)");
     // PEANUTS (PR #164): PurpleVK T30 reports 30.2 MHz on this A650, but its timestamp queries read the 19.2 MHz always-on counter (measured against CLOCK_MONOTONIC).
@@ -404,7 +560,10 @@ static int init_once(void) {
       V.gpl = want && x_gpl && fgpl.graphicsPipelineLibrary && pgpl.graphicsPipelineLibraryFastLinking;
       VLOG("graphics pipeline libraries: %s", V.gpl ? "on (a pipeline the cache lacks is linked from stage libraries, the optimized one is made in the background; DM_VK_GPL=0 off)"
            : !x_gpl ? "not on this device" : !fgpl.graphicsPipelineLibrary ? "extension without the feature" : !pgpl.graphicsPipelineLibraryFastLinking ? "no fast linking" : "off (DM_VK_GPL=0)"); }
+    if (VKA_ENV("DM_VK_CLIP_DIAG", 0))
+        VLOG("[clip-diag] gpl_initial_active=%d fast_link=%u", V.gpl, pgpl.graphicsPipelineLibraryFastLinking);
     V.placed_align = pmp.minPlacedMemoryMapAlignment ? pmp.minPlacedMemoryMapAlignment : 4096; V.max_alloc = pm3.maxMemoryAllocationSize;
+    if (V.fd_alias == 2 && V.max_alloc > (VkDeviceSize)(256u << 20)) V.max_alloc = 256u << 20;   // PEANUTS: an AHardwareBuffer BLOB is one allocation of at most this (valhall-native)
     V.max_push = V.push_desc ? ppd.maxPushDescriptors : 0;
     if (V.mesh && !vk.vkCmdDrawMeshTasksEXT) V.mesh = V.task = 0;
     if (V.mesh) { V.mesh_inv = pmesh.maxMeshWorkGroupInvocations; V.task_inv = pmesh.maxTaskWorkGroupInvocations; V.mesh_out_v = pmesh.maxMeshOutputVertices;
@@ -420,7 +579,12 @@ static int init_once(void) {
          p11.subgroupSupportedStages & VK_SHADER_STAGE_GEOMETRY_BIT ? "yes" : "NO", p11.subgroupSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT ? "yes" : "NO", p11.subgroupSupportedStages & VK_SHADER_STAGE_VERTEX_BIT ? "yes" : "NO",
          p11.subgroupSupportedOperations, p11.subgroupQuadOperationsInAllStages ? "yes" : "no", p13.requiredSubgroupSizeStages);
     V.subgroup_stages = p11.subgroupSupportedStages;
+    V.subgroup_ops = p11.subgroupSupportedOperations;
     V.subgroup_quad = !!(p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);   // PEANUTS: vka_shader.c quad_shfl
+    V.sync2 = dev_v13 && f13.synchronization2 ? 1 : 0;
+    V.ext_img_fmt = f2.features.shaderStorageImageExtendedFormats ? 1 : 0;
+    V.fp16 = (dev_v12 && f12.shaderFloat16) ? 1 : 0;
+    V.maint4 = (dev_v13 && f13.maintenance4) ? 1 : 0;
     V.cache_ctl = f13.pipelineCreationCacheControl;
     V.subgroup_req_stages = f13.subgroupSizeControl ? p13.requiredSubgroupSizeStages : 0;
     V.subgroup_size = p11.subgroupSize; V.subgroup_min = p13.minSubgroupSize ? p13.minSubgroupSize : p11.subgroupSize; V.subgroup_max = p13.maxSubgroupSize ? p13.maxSubgroupSize : p11.subgroupSize;
@@ -489,13 +653,151 @@ static int init_once(void) {
          "uniform alignment %llu (range %llu), storage alignment %llu, subgroups %u (%u-%u)",
          V.push_desc ? "yes" : "no", V.max_push, V.vin_dyn ? "yes" : "no", V.null_desc ? "yes" : "no", V.idx8 ? "yes" : "no", V.divisor ? "yes" : "no", V.logic_op ? "yes" : "no",
          V.dual_src ? "yes" : "no", V.geom ? "yes" : "no", V.tess ? "yes" : "no", (unsigned long long)V.ub_align, (unsigned long long)V.ub_range, (unsigned long long)V.sb_align, V.subgroup_size, V.subgroup_min, V.subgroup_max);
+    if (!V.placed && !V.fd_alias) {
+        char mt[512]; size_t mtn = 0; mt[0] = 0;
+        for (uint32_t i = 0; i < V.memp.memoryTypeCount && mtn < sizeof mt; i++)
+            mtn += (size_t)snprintf(mt + mtn, sizeof mt - mtn, "%s%u:%#x(h%u)", i ? " " : "", i, V.memp.memoryTypes[i].propertyFlags, V.memp.memoryTypes[i].heapIndex);
+        VLOG("memory types (%u): %s; AHB ext=%d", V.memp.memoryTypeCount, mt, x_ahb);
+        if (!x_host) {
+            VLOG("host pointer zero-copy (VK_EXT_external_memory_host): not on this device");
+        } else {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2h = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
+            vk.vkGetPhysicalDeviceProperties2(V.pd, &p2h);
+            PFN_vkGetMemoryHostPointerPropertiesEXT get_hp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vk.vkGetDeviceProcAddr(V.dev, "vkGetMemoryHostPointerPropertiesEXT");
+            int hp_ok = 0; uint32_t hp_bits = 0; char hp_why[160] = "missing vkGetMemoryHostPointerPropertiesEXT";
+            if (get_hp) {
+                size_t sz = 65536;
+                void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (mem == MAP_FAILED) {
+                    snprintf(hp_why, sizeof hp_why, "mmap failed");
+                } else {
+                    VkMemoryHostPointerPropertiesEXT mhp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+                    VkResult hr = get_hp(V.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, mem, &mhp);
+                    hp_bits = mhp.memoryTypeBits;
+                    if (hr != VK_SUCCESS || !hp_bits) {
+                        snprintf(hp_why, sizeof hp_why, "getProps %d (bits %#x)", hr, hp_bits);
+                    } else {
+                        uint32_t htype = UINT32_MAX;
+                        for (uint32_t i = 0; i < V.memp.memoryTypeCount && htype == UINT32_MAX; i++)
+                            if ((hp_bits & (1u << i)) && (V.memp.memoryTypes[i].propertyFlags & HV) == HV) htype = i;
+                        if (htype == UINT32_MAX)
+                            for (uint32_t i = 0; i < V.memp.memoryTypeCount && htype == UINT32_MAX; i++)
+                                if (hp_bits & (1u << i)) htype = i;
+                        VkExternalMemoryBufferCreateInfo emb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+                        VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                               VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (V.bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
+                        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &emb, .size = sz, .usage = u};
+                        VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory dmem = VK_NULL_HANDLE;
+                        if ((hr = vk.vkCreateBuffer(V.dev, &bci, NULL, &buf))) {
+                            snprintf(hp_why, sizeof hp_why, "vkCreateBuffer %d", hr);
+                        } else if (htype == UINT32_MAX) {
+                            snprintf(hp_why, sizeof hp_why, "no matching type in %#x", hp_bits);
+                        } else {
+                            VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
+                            if (!(mr.memoryTypeBits & (1u << htype))) {
+                                snprintf(hp_why, sizeof hp_why, "buffer rejects type %u (buf %#x, host %#x)", htype, mr.memoryTypeBits, hp_bits);
+                            } else {
+                                VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = mem};
+                                VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &imp, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+                                VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = V.bda ? (void *)&af : (void *)&imp, .allocationSize = mr.size, .memoryTypeIndex = htype};
+                                if ((hr = vk.vkAllocateMemory(V.dev, &mai, NULL, &dmem))) {
+                                    snprintf(hp_why, sizeof hp_why, "vkAllocateMemory %d (type %u)", hr, htype);
+                                } else if ((hr = vk.vkBindBufferMemory(V.dev, buf, dmem, 0))) {
+                                    snprintf(hp_why, sizeof hp_why, "vkBindBufferMemory %d", hr);
+                                } else {
+                                    hp_ok = 1;
+                                    snprintf(hp_why, sizeof hp_why, "ok (type %u, flags %#x)", htype, V.memp.memoryTypes[htype].propertyFlags);
+                                }
+                            }
+                        }
+                        if (buf) vk.vkDestroyBuffer(V.dev, buf, NULL);
+                        if (dmem) vk.vkFreeMemory(V.dev, dmem, NULL);
+                    }
+                    munmap(mem, sz);
+                }
+            }
+            VLOG("host pointer zero-copy (VK_EXT_external_memory_host): %s (align %llu, typeBits %#x, %s)",
+                 hp_ok ? "usable" : "unavailable", (unsigned long long)hp.minImportedHostPointerAlignment, hp_bits, hp_why);
+        }
+    }
     void vka_driver_notes(void); vka_driver_notes();   // what driver_open did before the log was open (the Turnip UBWC hint)
-    if (!V.placed && !V.fd_alias) VRED("no placed maps or exported guest memory alias: guest memory stays anonymous and the GPU sees no memory pool");
+    if (!V.placed && !V.fd_alias) {
+        if (V.mali_staging) VLOG("no placed maps or exported guest memory alias: running with shadow/staging buffers (DM_VK_MALI_STAGING=1)");
+        else VRED("no placed maps or exported guest memory alias: guest memory stays anonymous and the GPU sees no memory pool");
+    }
     if (!swap) VRED("no VK_KHR_swapchain: nothing is presented");
     vka_rs_init();   // PEANUTS: DM_RES_SCALE, and the device's depth blits said in the log (vka_tex.c vka_resscale.inc)
     vka_present_init();
+    VLOG("mali-effective: staging=%d robust=%d readback_opt=%d upload_opt=%d arch_opt=%d b2t_mirror=%d enc=%d worker=%d",
+         V.mali_staging, f2.features.robustBufferAccess ? 1 : 0,
+         VKA_ENV("DM_VK_MALI_READBACK_OPT", 1) ? 1 : 0,
+         vka_mali_upload_opt_on(), vka_mali_arch_opt_on(),
+         (!V.mali_staging && VKA_ENV("DM_VK_B2T_MIRROR", 1)) ? 1 : 0,
+         VKA_ENV("DM_VK_ENC", 1) ? 1 : 0, VKA_ENV("DM_VK_WORKER", 1) ? 1 : 0);
+    if (V.drv.is_arm_gpu || V.mali_staging) {
+        const char *drv_kind = V.drv.is_panvk ? "panvk" : V.drv.is_arm_prop ? "arm-prop" : "other";
+        int has_hc = vka_mem_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0) != UINT32_MAX;
+        // M10B-3: Capability-driven policy selection (0=Compatibility, 1=Balanced, 2=Performance)
+        const char *pol_env = getenv("DM_VK_MALI_POLICY");
+        if (pol_env && *pol_env && strcmp(pol_env, "auto") != 0) {
+            V.mali_policy_auto = 0;
+            if (!strcmp(pol_env, "compat") || !strcmp(pol_env, "0")) V.mali_policy = 0;
+            else if (!strcmp(pol_env, "balanced") || !strcmp(pol_env, "1")) V.mali_policy = 1;
+            else V.mali_policy = 2;
+        } else {
+            V.mali_policy_auto = 1;
+            if (V.drv.is_panvk) {
+                V.mali_policy = (V.push_desc && V.bda && has_hc) ? 2 : 1;
+            } else if (V.drv.is_arm_prop) {
+                if (V.push_desc && has_hc && (V.drv.arm_major == 0 || V.drv.arm_major >= 48) && V.props.apiVersion >= VK_API_VERSION_1_3) V.mali_policy = 2;
+                else if (V.push_desc && V.props.apiVersion >= VK_API_VERSION_1_2) V.mali_policy = 1;
+                else V.mali_policy = 0;
+            } else {
+                V.mali_policy = (V.push_desc && has_hc) ? 2 : 1;
+            }
+        }
+        static const char *const k_pol_names[3] = {"Compatibility", "Balanced", "Performance"};
+        int req_pol = -1, req_bc = -1, req_alias = -1, req_tex = -1;
+        const char *ui_req = getenv("DM_VK_MALI_UI_REQ");
+        if (ui_req) sscanf(ui_req, "pol=%d,bc=%d,alias=%d,tex=%d", &req_pol, &req_bc, &req_alias, &req_tex);
+        const char *ovr_src = getenv("DM_VK_MALI_OVR_SRC");
+        if (!ovr_src || !*ovr_src) ovr_src = "none";
+        int eff_bc = VKA_ENV("DM_VK_MALI_BC_DECODE", 0);
+        int eff_alias = VKA_ENV("DM_VK_MALI_BC_ALIAS", 0) != 0;
+        int eff_tex = VKA_ENV("DM_VK_MALI_TEX_OUTPUT", 0);
+        extern int vka_astc_gpu_supported(void);
+        extern int vka_classic_rp(void);
+        int astc_avail = vka_astc_gpu_supported();
+        int astc_active = (eff_tex == 1 && astc_avail && (V.mali_staging || V.drv.is_arm_gpu));
+        const char *astc_fb = (eff_tex <= 0) ? "off" : (!V.mali_staging && !V.drv.is_arm_gpu) ? "not_mali" : !V.astc_ldr ? "no_astc_ldr" : !(V.astc_caps & VKA_ASTC_4X4) ? "no_astc_4x4" : !V.push_desc ? "no_push_desc" : (eff_tex > 1) ? "unsupported_block_size" : "none";
+        int crp = vka_classic_rp();
+        int conv_fb = crp && (!V.imageless || VKA_ENV("DM_VK_CONV_FB", 0));
+        VLOG("[mali-diag] policy=%s (%s) req_pol=%d ovr_src=%s", k_pol_names[V.mali_policy], V.mali_policy_auto ? "auto" : "override", req_pol, ovr_src);
+        VLOG("[mali-diag] effective: bc_req=%d bc_eff=%d alias_req=%d alias_eff=%d tex_req=%d tex_eff=%d astc_avail=%d astc_active=%d astc_fb=%s classic_rp=%d conv_fb=%d",
+             req_bc, eff_bc, req_alias, eff_alias, req_tex, eff_tex, astc_avail, astc_active, astc_fb, crp, conv_fb);
+        VLOG("[mali-diag] gpu=\"%s\" vendor=%#x device=%#x api=%u.%u.%u drv_id=%d(%s) drv_ver=%#x r=%dp%d info=\"%s\"",
+             V.props.deviceName, V.drv.vendor_id, V.drv.device_id,
+             VK_API_VERSION_MAJOR(V.drv.api_version), VK_API_VERSION_MINOR(V.drv.api_version), VK_API_VERSION_PATCH(V.drv.api_version),
+             V.drv.driver_id, drv_kind, V.drv.driver_version, V.drv.arm_major, V.drv.arm_minor, V.drv.driver_info);
+        VLOG("[mali-diag] caps: placed=%d fd_alias=%d staging=%d host_cached=%d imageless=%d dyn_rp=%d tl_sem=%d tl_host=%d push_desc=%d(%u) null_desc=%d bda=%d uab=%d mem_budget=%d",
+             V.placed, V.fd_alias, V.mali_staging, has_hc, V.imageless, f13.dynamicRendering ? 1 : 0, f12.timelineSemaphore ? 1 : 0, V.tl_host,
+             V.push_desc, V.max_push, V.null_desc, V.bda, V.uab, V.mem_budget);
+        VLOG("[mali-diag] features: astc_ldr=%d(4x4=%d,6x6=%d,8x8=%d) fp16=%d subgroup=%u(stages=%#x)",
+             V.astc_ldr, !!(V.astc_caps & VKA_ASTC_4X4), !!(V.astc_caps & VKA_ASTC_6X6), !!(V.astc_caps & VKA_ASTC_8X8),
+             f12.shaderFloat16 ? 1 : 0, V.subgroup_size, V.subgroup_stages);
+    }
+    if (VKA_ENV("DM_VK_BC_GPU_TEST", 0)) {
+        extern int vka_bc_gpu_selftest(void);
+        vka_bc_gpu_selftest();
+    }
+    if (VKA_ENV("DM_VK_ASTC_TEST", 0)) {
+        extern int vka_astc_gpu_selftest(void);
+        vka_astc_gpu_selftest();
+    }
     return 1;
 }
+PFN_vkGetInstanceProcAddr vka_gipa(void) { return vk.vkGetInstanceProcAddr; }
 int vka_init(void) {
     if (__atomic_load_n(&g_state, __ATOMIC_ACQUIRE)) return g_state > 0;
     pthread_mutex_lock(&g_init_mu);
@@ -659,13 +961,16 @@ static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, co
 // Super Mario Bros. Wonder's program 1 hung when frame generation was switched on and off (the submission behind the gate never ran, the present never came back)
 int vka_queue_idle(void) {
     if (vka_hung()) return 0;
+    uint64_t t0 = now_ns();
+    atomic_fetch_add_explicit(&g_m5b_diag.queue_idle_calls, 1, memory_order_relaxed);
     uint64_t q = vka_fence_queued();
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &V.tl, .pValues = &q};
     int cw = q ? vka_worker_cpu_wait(q) : 0;
     VkResult r = q ? vk.vkWaitSemaphores(V.dev, &wi, vka_hang_ns()) : VK_SUCCESS;
     vka_worker_cpu_wait_end(cw);
-    if (r) { VRED("queue idle: fence %llu not reached in %.1f s (%d): not waited for", (unsigned long long)q, vka_hang_ns() / 1e9, r); return 0; }
+    if (r) { atomic_fetch_add_explicit(&g_m5b_diag.queue_idle_ns, now_ns() - t0, memory_order_relaxed); VRED("queue idle: fence %llu not reached in %.1f s (%d): not waited for", (unsigned long long)q, vka_hang_ns() / 1e9, r); return 0; }
     pthread_mutex_lock(&V.qmu); vk.vkQueueWaitIdle(V.q); pthread_mutex_unlock(&V.qmu);
+    atomic_fetch_add_explicit(&g_m5b_diag.queue_idle_ns, now_ns() - t0, memory_order_relaxed);
     return 1;
 }
 uint64_t vka_fence_queued(void) { return __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE); }
@@ -968,10 +1273,11 @@ static void *completion_main(void *arg) {
                 if (!stall_t0 || stall_at != done) { stall_t0 = t - 500000000ull; stall_at = done; stall_logged = 0; parts_logged = 0; }
                 double st = (t - stall_t0) / 1e9;
                 if (st >= 1 && !parts_logged) { parts_logged = 1; vka_exec_stall_parts(); }   // (before the driver declares the device lost, which can come within 2 s)
-                if (st >= 2 && !stall_logged) { stall_logged = 1; VRED("GPU: fence %llu not reached after %.1f s (at %llu, %llu handed to the queue)", (unsigned long long)want, st, (unsigned long long)v, (unsigned long long)vka_fence_queued()); }
+                if (st >= 2 && !stall_logged) { stall_logged = 1; VRED("GPU: fence %llu not reached after %.1f s (at %llu, %llu handed to the queue)", (unsigned long long)want, st, (unsigned long long)v, (unsigned long long)vka_fence_queued()); vka_m5b_diag_log("fence-stall"); vka_m5b_stall_dump(want); vka_mali_ft_dump("fence-stall", 128); }   // [MALI-EXT] Mali fence-stall diagnostics
                 if (t - stall_t0 < vka_hang_ns()) continue;
                 hang_declare(want, v, st, "no progress");
             } else if (r && r != VK_TIMEOUT) {
+                vka_mali_ft_dump("device-lost", 128);
                 char w[64]; snprintf(w, sizeof w, "vkWaitSemaphores %d (the device is lost)", r);
                 hang_declare(want, v > done ? v : done, 0, w);   // (a lost device reads its timeline as 0: the last value published done instead)
             } else stall_t0 = 0;

@@ -898,8 +898,20 @@ static void fpslocker_seal(module_t *m) {
 int dm_fpslocker_plan_active(void) { for (int i=0;i<g_nmod;i++) if (g_mod[i].fpslocker_active) return 1;return 0; }
 static int fpslocker_clock_selected(void) { for (int i=0;i<g_nmod;i++) if (g_mod[i].fpslocker_clock) return 1;return 0; }
 
-// Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
-// what lies between (ro and data on the same page can only go together) is writable
+// Seal executable pages after copying into anonymous mappings. NSO segment tables are 16 KiB-oriented, but mprotect follows the host page size
+// (4 KiB on this Mali phone). Never strip PROT_WRITE from a host page that still holds .data / .got: tiny modules (rtld TEXT_END 0x19f0, DATA_OFF
+// 0x3000) used to round text up with a hard-coded 16 KiB mask to 0x4000 and SEGV_ACCERR on the first RELATIVE write into data during relocate().
+// When text and data share one host page, leave that page writable (ro/data can only share permissions together).
+static uint64_t text_rx_bytes(const module_t *m) {
+    uint64_t page = (uint64_t)plat_page_size();
+    if (page < 0x1000 || (page & (page - 1))) page = 0x1000;
+    uint64_t rx = (m->text_end + page - 1) & ~(page - 1);
+    if (m->data_off) {
+        uint64_t data_pg = m->data_off & ~(page - 1);
+        if (rx > data_pg) rx = data_pg;
+    }
+    return rx;
+}
 static void map_image(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
     size_t sz; uint8_t *raw = slurp(path, &sz);
@@ -916,8 +928,8 @@ static void map_image(module_t *m, const char *dir) {
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
         free(raw); install_key_page(m); window_apply(m); fiber_pac_apply(m); pac_patch_text(m); option_apply_patches(m); fpslocker_apply_plan(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
-        uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
-        if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
+        uint64_t rx = text_rx_bytes(m);
+        if (rx && mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
         if (mprotect(a, m->patch_len, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
         if (pre > m->patch_len && mprotect(a + m->patch_len, pre - m->patch_len, PROT_NONE)) die("%s mprotect gap", m->name);
         fpslocker_seal(m);
@@ -927,8 +939,8 @@ static void map_image(module_t *m, const char *dir) {
     m->base = module_mmap(m->name, m->size, m->nro);   // PEANUTS: module arena (see above)
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m); window_apply(m); fiber_pac_apply(m); pac_patch_text(m); option_apply_patches(m); fpslocker_apply_plan(m);
-    uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
-    if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
+    uint64_t rx = text_rx_bytes(m);   // [MALI-EXT] text_rx_bytes: never mprotect past .text when the NSO has no page-aligned text end (DDDA)
+    if (rx && mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     uint64_t po = m->patch_off & ~0x3FFFull;
     if (mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
     fpslocker_seal(m);

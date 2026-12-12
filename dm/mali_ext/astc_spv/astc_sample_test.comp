@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT
+// Hardware ASTC texture sampling verification shader for vka_astc_gpu_selftest (M9C-C)
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D u_astc;
+layout(set = 0, binding = 1, std430) writeonly buffer DstRGBA8 {
+    uint dst_rgba8[];
+};
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+    vec4 c = texelFetch(u_astc, ivec2(x, y), 0);
+    uvec4 u = uvec4(clamp(round(c * 255.0), 0.0, 255.0));
+    dst_rgba8[y * pc.width + x] = u.r | (u.g << 8u) | (u.b << 16u) | (u.a << 24u);
+}

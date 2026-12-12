@@ -33,6 +33,8 @@ static inline int vka_red_repeat(void) { static int n = -1; if (n < 0) { const c
 #define VKA_DEVICE_FNS(X) \
     X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkQueueBindSparse) X(vkGetImageSparseMemoryRequirements) \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) X(vkUnmapMemory) X(vkMapMemory2KHR) X(vkUnmapMemory2KHR) X(vkGetMemoryFdKHR) \
+    X(vkGetAndroidHardwareBufferPropertiesANDROID) \
+    X(vkFlushMappedMemoryRanges) X(vkInvalidateMappedMemoryRanges) \
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkGetBufferDeviceAddress) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkGetImageMemoryRequirements2) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) \
     X(vkCreateSampler) X(vkDestroySampler) \
@@ -42,7 +44,7 @@ static inline int vka_red_repeat(void) { static int n = -1; if (n < 0) { const c
     X(vkCreateEvent) X(vkDestroyEvent) X(vkSetEvent) X(vkCmdWaitEvents) X(vkDestroyCommandPool) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) \
     X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdResolveImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) \
-    X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCreateRenderPass) X(vkCreateFramebuffer) \
+    X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) \
     X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) \
     X(vkGetRefreshCycleDurationGOOGLE) X(vkGetPastPresentationTimingGOOGLE) \
@@ -78,6 +80,11 @@ static inline double vka_env_c(vka_envc *c, const char *key, double def) {
 }
 #define VKA_ENVF(key, def) ({ static vka_envc c_; vka_env_c(&c_, key, def); })
 #define VKA_ENV(key, def) ((int)VKA_ENVF(key, def))
+static inline int vka_clip_diag_target(uint64_t vs, uint64_t fs) {
+    return (vs == UINT64_C(0x206f0c6f284f21e1) && !fs) ||
+           (vs == UINT64_C(0x7ae2d605ff360404) && fs == UINT64_C(0xd64c6e2e7d9f058c));
+}
+uint64_t vka_clip_diag_replay(uint64_t *frame);
 int vka_env_str(const char *key, char *out, size_t n);   // a string switch as live control sees it (1 = set); not cached: for switches read rarely
 // The window the log diagnostics share (DM_VK_SB_PEEK, DM_VK_UB_PEEK, DM_VK_TEX_PEEK, DM_VK_RANGE_WATCH, DM_VK_ZLOG, the report counter log): lines are logged from frame
 // DM_VK_LOG_FROM (default 0) and at most DM_VK_LOG_LINES of them (each diagnostic's own default, def, when unset)
@@ -110,12 +117,13 @@ void vka_exec_counts(uint64_t *ops, uint64_t *subs, uint64_t *rec_ns);   // vka_
 typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties memp;
-    int placed, placed_range, unmap_reserve, fd_alias, bda, uab, display_timing, has_android_surface;
+    int placed, placed_range, unmap_reserve, fd_alias, bda, uab, display_timing, has_android_surface, mali_staging;
     int mem_budget;                                 // VK_EXT_memory_budget: the texture cache's limit reads the image heap's budget and usage (vka_tex.c, vka_texlimit.h)
     void *perf_hint;                                // vkQueueSetPerfHintQCOM (VK_QCOM_queue_perf_hint), NULL without it: vka_gpu_floor
     // The draw path's device facts: push descriptors (and how many a set may hold), vertex input dynamic state, robustness2's null descriptors, 8-bit indices,
     // instance-rate divisors, logic operations, dual-source blending, geometry and tessellation stages, depth clamp, fill mode lines, wide lines
-    int imageless;   // imagelessFramebuffer (Vulkan 1.2): classic render passes need it (DM_VK_CLASSIC_RP)
+    int imageless;   // imagelessFramebuffer (Vulkan 1.2 / KHR_imageless_framebuffer): classic render passes use it when available, else conventional VkFramebuffer
+    int dyn_rp;      // dynamicRendering (Vulkan 1.3 / KHR_dynamic_rendering)
     int minmax;      // samplerFilterMinmax (Vulkan 1.2): NVN's min / max sampler reduction (vka_tex.c sampler_of)
     int draw_count;                                 // drawIndirectCount (Vulkan 1.2): an indirect-count multi-draw's count read by the GPU (vka_draw.c vka_mdi_gpu)
     int push_desc, vin_dyn, null_desc, idx8, divisor, logic_op, dual_src, geom, tess, depth_clamp, fill_lines, depth_bias_clamp, multi_vp, a2c;
@@ -135,13 +143,25 @@ typedef struct {
     int xfb;                                        // PEANUTS: VK_EXT_transform_feedback is on (DM_VK_XFB=0 leaves it off): NVN transform feedback is captured (vka_tf.c)
     int cache_ctl;                                  // pipelineCreationCacheControl (core 1.3): a pipeline may be asked for with FAIL_ON_PIPELINE_COMPILE_REQUIRED (vka_pso.c cs_obtain's cache-only try)
     int gpl;                                        // graphics pipeline libraries with fast linking (VK_EXT_graphics_pipeline_library): a pipeline the cache lacks is linked from stage libraries at once, the optimized one made in the background (vka_pso.c)
-    uint32_t max_push, max_vin_bindings, subgroup_size, subgroup_min, subgroup_max, subgroup_stages;   // subgroup_stages: VkShaderStageFlags with subgroup operations
+    uint32_t max_push, max_vin_bindings, subgroup_size, subgroup_min, subgroup_max, subgroup_stages, subgroup_ops;   // subgroup_stages: VkShaderStageFlags with subgroup operations
     uint32_t subgroup_req_stages;                   // VkShaderStageFlags a pipeline may pin the subgroup size in (requiredSubgroupSizeStages; 0 without subgroupSizeControl)
     int subgroup_quad;                              // PEANUTS: VK_SUBGROUP_FEATURE_QUAD_BIT (quad operations; in the fragment stage wherever it has subgroup operations)
+    int sync2, ext_img_fmt, fp16, maint4;           // F1D: ZeroFG capability checks (Vulkan 1.3 synchronization2, shaderStorageImageExtendedFormats, shaderFloat16, maintenance4)
     // The driver (VkPhysicalDeviceDriverProperties.driverID: VK_DRIVER_ID_QUALCOMM_PROPRIETARY, VK_DRIVER_ID_MESA_TURNIP, ...). A per-driver default keys on this and on
     // feature queries, never on the driver's name; each such default keeps its DM_VK_* switch (android/README.md "Custom GPU drivers")
     int driver_id;
     int qcom_old;                                   // Qualcomm's own driver before 512.800 (512.676 on the Adreno 740): per-driver defaults key on it (vka_dev.c DM_VK_VIN_DYN, vka_pso.c DM_VK_PREWARM)
+    struct {
+        uint32_t vendor_id, device_id, driver_version, api_version;
+        int driver_id;
+        int is_arm_gpu, is_arm_prop, is_panvk;
+        int arm_major, arm_minor;
+        char driver_name[256], driver_info[256];
+    } drv;
+    int astc_ldr; uint32_t astc_caps;               // M9C-B: textureCompressionASTC_LDR and VKA_ASTC_{4X4,6X6,8X8} format support bitmask
+    int mali_policy; int mali_policy_auto;          // M10B-3: 0=Compatibility, 1=Balanced, 2=Performance
+    int clip_dist;                                  // IC-G19: physical+logical shaderClipDistance enabled && maxClipDistances > 0
+    int clip_emu;                                   // IC-G19: immutable per-device ClipDistance emulation policy (1 only when !clip_dist && DM_VK_MALI_CLIP_EMU=1)
     VkDeviceSize ub_align, sb_align, ub_range, sb_range;
     VkDeviceSize placed_align, max_alloc;
     uint32_t guest_type, local_type, upload_type;   // guest RAM (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED, or the nearest), images, upload arenas
@@ -165,6 +185,8 @@ uint64_t vka_fp_host(const char *who);
 static inline void vka_fp_back(uint64_t was) { vka_fp_leave(was); }
 int vka_fp_guest(void);
 int vka_ok(void);
+PFN_vkGetInstanceProcAddr vka_gipa(void);
+void vka_fb_forget_view(VkImageView v);   // M10B-2: invalidate conventional VkFramebuffers referencing a destroyed view
 struct AHardwareBuffer *vka_gl_ahb(uint64_t serial);   // PEANUTS: the AHardwareBuffer of an NVN texture made from a GL texture, acquired (the caller releases it); NULL for others (vka_gl.c)
 uint32_t vka_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal);
@@ -287,6 +309,27 @@ void *vka_mem_mapped(size_t n);   // no placed maps: a mapped allocation as a se
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max);   // the placed segments by address (guest range and device address); the count
 uint64_t vka_mem_sink(void);   // raw global memory's sink for accesses in no pool (entry 0 of its table); 0 if none
 uint64_t vka_mem_placed_bytes(uint64_t *peak);     // bytes of placed Vulkan memory now (and the peak)
+// Mali shadow buffer sync (DM_VK_MALI_STAGING): copy [addr, addr+size) between guest RAM and the shadow buffer.
+// No-ops when V.mali_staging == 0 or when addr is not in a Mali shadow segment. Caller must NOT hold g_rw.
+void vka_mali_sync_to_gpu(uint64_t addr, uint64_t size);    // guest RAM → shadow buffer (explicit CPU write, clears gpu_auth)
+void vka_mali_sync_to_gpu_preserve_auth(uint64_t addr, uint64_t size); // guest RAM → shadow buffer, preserving GPU-authoritative ranges
+void vka_mali_sync_ro(uint64_t addr, uint64_t size);        // cached sync for read-mostly buffers (SSBO, index)
+void vka_mali_sync_from_gpu(uint64_t addr, uint64_t size);  // shadow buffer → guest RAM (after GPU writes it, e.g. compute SSBO)
+void vka_mali_auth_mark_gpu(uint64_t addr, uint64_t size);
+void vka_mali_auth_clear_range(uint64_t addr, uint64_t size);
+void vka_mali_auth_reconcile(uint64_t addr, uint64_t size);
+int vka_mem_is_cpu_no_access(uint64_t addr, uint64_t size);
+void vka_tex_set_readback_opt_override(int mode);
+void vka_mali_set_upload_opt_override(int mode);
+int vka_mali_upload_opt_on(void);
+void vka_mali_set_arch_opt_override(int mode);
+int vka_mali_arch_opt_on(void);
+int vka_mali_bar_opt_on(void);
+int vka_mali_tbdr_opt_on(void);
+uint32_t vka_exec_discard_mask(const p_set_rt *rt, int has_rt, uint32_t w, uint32_t h);
+void vka_mali_sync_reset(void);
+uint32_t vka_mali_iv_gen(void);
+void vka_mali_sync_invalidate_range(uint64_t addr, uint64_t size);                             // invalidate Mali shadow sync cache
 
 // ---------- Textures (vka_tex.c) ----------
 typedef struct {
@@ -318,6 +361,9 @@ typedef struct vka_img {
     int refs, inited, gpu_owned, cpu_dirty;
     int is_video;
     uint8_t gl_ahb;          // PEANUTS: the image of a GL texture's AHardwareBuffer, imported (vka_tex.c img_create_gl, vka_gl.c): GL draws its content
+    // [MALI-EXT] after gl_ahb, in its padding: the layout assertion below keeps the upstream numbers
+    uint8_t mali_bc_dec;     // decoded from BCn to RGBA8 on CPU/GPU when Mali staging is active
+    uint8_t mali_astc_out;   // M9C-D: transcoded to ASTC 4x4 LDR when DM_VK_MALI_TEX_OUTPUT=1
     uint64_t last_frame;
     uint64_t linger;         // PEANUTS: the frame a GPU-drawn image's last texture object was finalized in, kept for one of the same storage and shape (vka_tex.c linger_*); 0 = not lingering
     uint64_t pool_frame;     // the last prune that found a live texture pool slot naming it (vka_tex_prune_locked): shaders may read it through the pool, so it is in use
@@ -387,6 +433,7 @@ _Static_assert(sizeof(void *) != 8 || (sizeof(vka_imem) == 40 && sizeof(vka_img)
 // PEANUTS begin: resolution scale (DM_RES_SCALE, restart only): vka_resscale.h the arithmetic, vka_resscale.inc (in vka_tex.c) the images and what the rest is for
 #include "vka_resscale.h"
 #include "vka_imgdecl.h"   // PEANUTS: the formats its shader images declare (vka_shader.c, vka_draw.c)
+#include "vka_ubuse.h"     // PEANUTS (SwitchUNative): the bytes of each uniform buffer a shader reads (vka_shader.c, vka_draw.c ubo_desc), DM_VK_EXP_UB_PARTIAL
 extern uint32_t vka_rs_q;   // the factor in quarters (VKRS_ONE = 1x: off), set once by vka_rs_init before anything is replayed
 static inline int vka_rs_on(void) { return vka_rs_q != VKRS_ONE; }
 // Why a scaled image went back to 1x (counted; the first 16 of each logged)
@@ -440,9 +487,40 @@ void vka_img_written_rect_at(vka_img *im, int color_level, uint32_t lv, uint32_t
 void vka_img_color_written_nobc_at(vka_img *im, int color_level, const char *file, int line);   // PEANUTS: render-target write whose BC alias sync rect is queued at vka_rp_end
 void vka_tex_bc_sync_queue_rect(vka_img *im, uint32_t lv, uint32_t l0, uint32_t nl, uint32_t x, uint32_t y, uint32_t w, uint32_t h);   // PEANUTS
 void vka_tex_bc_sync_queue_full(vka_img *im);   // PEANUTS
+void vka_tex_bc_prof_dump(void);
+void vka_tex_bc_alias_stats(uint64_t *cpu_calls, uint64_t *gpu_calls, uint64_t *full, uint64_t *partial, uint64_t *failures);
+
+enum {
+    VKA_ASTC_4X4 = 1u << 0,
+    VKA_ASTC_6X6 = 1u << 1,
+    VKA_ASTC_8X8 = 1u << 2,
+};
+enum {
+    M9C_FB_NONE = 0,
+    M9C_FB_DISABLED,
+    M9C_FB_NO_CAP,
+    M9C_FB_TARGET,
+    M9C_FB_USAGE,
+    M9C_FB_HDR,
+    M9C_FB_DATA_SNORM,
+    M9C_FB_NON_BCN,
+    M9C_FB_ALIASED,
+    M9C_FB_SCRATCH,
+    M9C_FB_DISPATCH,
+    M9C_FB_ALPHA,   // PEANUTS: DM_VK_MALI_ASTC_SKIP_ALPHA: a BCn format with alpha stays RGBA8
+    M9C_FB_COUNT
+};
+int vka_astc_eligible(const tex_t *t, int out_mode, int *fb_reason);
+int vka_astc_encode_and_copy(VkCommandBuffer cb, vka_img *im,
+                             const vka_span *s_rgba, uint32_t lv, uint32_t ly,
+                             uint32_t w, uint32_t h, uint32_t z,
+                             int32_t ox, int32_t oy, int32_t oz,
+                             int gpu_src, uint64_t *bytes_out);
+int vka_tex_demote_astc(vka_img *im, VkCommandBuffer cb);
 #define vka_img_written(im) vka_img_written_at(im, -1, __FILE_NAME__, __LINE__)   // (the site is logged for a large image's first write, DM_VK_BIGIMG_MB)
 #define vka_img_written_rect(im, lv, l0, nl, x, y, w, h) vka_img_written_rect_at(im, -1, lv, l0, nl, x, y, w, h, __FILE_NAME__, __LINE__)   // PEANUTS
 #define vka_img_color_written(im, lv) vka_img_written_at(im, (int)(lv), __FILE_NAME__, __LINE__)
+void vka_tex_redo_img(vka_img *im);   // PEANUTS: mark texture for re-upload and CPU decode (mali_bc_dec)
 #define vka_img_color_written_nobc(im, lv) vka_img_color_written_nobc_at(im, (int)(lv), __FILE_NAME__, __LINE__)   // PEANUTS
 // Before a write is recorded into im (an attachment, a clear, a copy destination, a storage image): a zero-shared image gets memory of its own, cleared (vka_tex.c img_own).
 // Call it before taking a view of im for the write. Any thread that records (takes the table lock); no render pass may be open in cb unless upload batches are on
@@ -469,10 +547,18 @@ unsigned vka_tex_pfb_flags(void);              // 0: off; else the VKA_PFB_* fla
 void vka_tex_pfb_draw(void);                   // the draw or dispatch being recorded reads the pool (vka_draw.c): this submission copies the bitmap out
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence);   // the submission's end (vka_exec.c): the bitmap copied to a host slot and cleared
 VkImageView vka_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAspectFlags aspect, uint32_t level, uint32_t nlevels, uint32_t layer, uint32_t nlayers, const VkComponentMapping *swz);
+void vka_cpu_pin_bg(void);   // PEANUTS: vka_perf.c: pin a background compiler thread off the prime core(s) (DM_VK_COMPILER_BG_CORES, default 0)
+VkImageView vka_rt_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAspectFlags aspect, uint32_t level, uint32_t nlevels, uint32_t layer, uint32_t nlayers, const VkComponentMapping *swz);   // PEANUTS: as vka_view, for an attachment (DM_VK_MALI_KEEP_RTVIEW)
 void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence);   // PEANUTS: submission recording starts at this fence, including uploads not bound by a draw
+enum { VKA_BC_SITE_UPLOAD = 0, VKA_BC_SITE_SPARSE = 1, VKA_BC_SITE_COPY_BT = 2, VKA_BC_SITE_ALIAS = 3 };
+void vka_bc_prof_note(int site, uint64_t serial, int nvn_fmt, uint32_t w, uint32_t h, uint64_t in_bytes, uint64_t out_bytes, uint64_t cpu_ns, uint64_t readback_ns);
+int vka_bc_gpu_want(const vka_img *im, int nvn_fmt, uint32_t w, uint32_t h, int *fb_reason);
+void vka_bc_prof_gpu_note(int site, uint64_t serial, int nvn_fmt, uint32_t w, uint32_t h, uint64_t in_bytes, uint64_t out_bytes, uint64_t gpu_rec_ns, uint64_t rb_ns, uint64_t temp_bytes, int new_batch);
+void vka_bc_prof_fb(int reason);
 int vka_tex_bc_sync_any_pending(void);   // PEANUTS: any GPU-written uncompressed aliases waiting for a compressed read
-int vka_tex_bc_sync_reads_pending(const int *ids, int n, vka_img *const *keep, int nkeep);   // PEANUTS: sampled compressed textures with GPU-written uncompressed aliases waiting to be copied (keep: the open pass's colour targets, left queued)
-void vka_tex_bc_sync_flush_reads(VkCommandBuffer cb, const int *ids, int n, vka_img *const *keep, int nkeep, const char *where);   // PEANUTS: copy pending aliases for these compressed reads
+int vka_tex_bc_sync_reads_pending(const int *ids, int n, int pool, vka_img *const *keep, int nkeep);   // PEANUTS: sampled compressed textures with GPU-written uncompressed aliases waiting to be copied (keep: the open pass's colour targets, left queued)
+void vka_tex_bc_sync_flush_reads(VkCommandBuffer cb, const int *ids, int n, int pool, vka_img *const *keep, int nkeep, const char *where);   // PEANUTS: copy pending aliases for these compressed reads
+VkResult vka_rp_bc_alias_readback(VkCommandBuffer cb);   // M9B-4: submit & wait boundedly on replay prefix for CPU alias readback fallback without holding upload locks
 void vka_tex_uploads(VkCommandBuffer cb);
 VkDescriptorSet vka_bindless_set(void);
 uint32_t vka_bindless_tex_slots(void);        // PEANUTS: the pool's sampled-image table length, 0 without the pool set
@@ -553,6 +639,7 @@ int vka_tex_id_pending_rec(int id, uint8_t dim);
 int vka_tex_id_premake_rec(int id, VkCommandBuffer cb, uint8_t dim, int dry, uint64_t sub);   // PEANUTS: per-submission premake memo for table-pool handles (vka_tex.c)
 int vka_tex_id_storage_pending(int id);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)
 int vka_tex_id_decl_pending(int id, VkFormat decl, int mark);   // texture ID id's image has storage use but its format list lacks decl, the format a shader image declares: remade with it outside the pass (a draw ends its pass first; once per image and format)
+void vka_tex_rs_storage_keep(int on);              // [MALI-EXT] DM_VK_MALI_RS_COMPUTE: keep scaled image during storage upgrade when caller verified scale compatibility
 int vka_tex_id_tbuf(int id, int want, int storage, uint64_t *addr, uint64_t *bytes, VkFormat *fmt, uint32_t *texel);   // PEANUTS: a buffer texture's elements as a texel buffer: guest address, bytes, view format (vka_tex.c)
 int vka_tex_id_tbuf_rec(int id, int want, int storage, uint64_t *addr, uint64_t *bytes, VkFormat *fmt, uint32_t *texel);   // PEANUTS: recording-thread memo for vka_tex_id_tbuf (vka_tex.c)
 int vka_tex_id_class(int id);                       // the numeric class of texture ID id's view format: 1 uint, 2 sint, 0 other
@@ -574,6 +661,7 @@ typedef struct vka_shader {
     VkShaderModule mods[VKA_MOD_TERRAIN_NORMAL + 1]; // PEANUTS: library and runtime variants; the base is made when the shader is made
     struct vka_vinmod *vin;             // vertex modules with integer-fed inputs retyped, by masks (vka_shader_vin_module)
     struct vka_vinmod *fout;            // pixel modules with float outputs retyped for integer targets, by masks (vka_shader_fout_module)
+    struct vka_narrowmod *narrow_mods;  // PEANUTS(mali-port M4B): pixel modules with narrow 8/16-bit integer RT outputs masked/sign-extended
     vka_span c1; VkDeviceSize c1_len;   // the c1 bytes in static memory (none when c1_len is 0)
     int bad;                            // refused: no module, an unknown binding, an NV-only capability (logged once with its key)
     int gs_fx;                          // a geometry shader's memory writes (vka_spv_gs_claim): above 0, its draws bind a claim buffer at VKA_GS_CLAIM_BINDING
@@ -590,7 +678,12 @@ typedef struct vka_shader {
     vkrs_fb rs_fb;                      // PEANUTS: the 2D textures it fetches from or sizes by pixel (vkrs_spv_scan, #703): the ones rs_fetch_fix brings to one scale
     vkid_tab idecl;                     // PEANUTS: its set 0 shader images that declare a format (vka_imgdecl.h): viewed in that format (vka_draw.c)
     uint8_t idecl_views;                // its idecl formats are also the views of those images (DM_VK_IMG_DECL); without, idecl only tells img_retype what each access is
+    vkub_tab ubu;                       // [MALI-EXT] ubuse: its set 0 uniform buffers read only at constant elements, and the bytes read (vka_ubuse.h): a deferred-update shadow is that long; filled only with DM_VK_EXP_UB_PARTIAL=1
     uint8_t rs_fetch;                   // PEANUTS: it reads the support buffer's render_scale[1 + i] (a fetch by pixel or a size query of a 2D texture: vka_resscale.h vkrs_spv_scan), read only while DM_RES_SCALE is on
+    struct vka_clipmod *clip;           // PEANUTS(mali-port IC-G19): ClipDistance-lowered VS / prologue-discard FS derived modules
+    _Atomic uint8_t clip_insp;          // PEANUTS(mali-port IC-G19): 0 = uninspected, 1 = inspected (cached)
+    int8_t clip_status;                 // PEANUTS(mali-port IC-G19): cached vka_spv_clip_status
+    void *clip_info;                    // PEANUTS(mali-port IC-G19): cached vka_spv_clip_info* (allocated when non-NONE or FS)
 } vka_shader;
 // An instanced variant's key (vka_draw.c's instanced runs): its base shader's key XOR this. It is no key of the shader library, and the variant depends on the uniform
 // binding it was made for, which a pipeline key does not record: the prewarm list records the base key and the binding instead (pwrec.inst)
@@ -624,6 +717,22 @@ int vka_shader_memu_key(uint64_t key);      // key is no library entry but a tas
 uint32_t *vka_shader_memu_words(vka_shader *s, size_t *nb, char *err, size_t errn);   // a task / mesh shader's words for its compute form (vka_memu.c), malloc'd
 vka_shader *vka_shader_by_key(uint64_t key);   // the game library's shader of key (the library loaded first if needed); NULL = not there or refused
 VkShaderModule vka_shader_module(vka_shader *s, int variant);
+VkShaderModule vka_shader_nopad_module(vka_shader *s);
+VkShaderModule vka_shader_noclip_module(vka_shader *s);
+// PEANUTS(mali-port IC-G19): variant-complete ClipDistance emulation cache & diagnostics (vka_shader.c)
+typedef struct {
+    int variant;
+    uint32_t vin_u, vin_s, fout_u, fout_s, narrow;
+    uint64_t tex_u, tex_s;
+    uint32_t loc, plane_mask;
+    uint8_t is_fs;
+} vka_clipmod_key;
+int vka_shader_clip_inspect(vka_shader *s, void *out_info); // out_info: vka_spv_clip_info* (nullable); returns vka_spv_clip_status
+VkShaderModule vka_shader_clip_module(vka_shader *s, const vka_clipmod_key *k, char *err, size_t errn);
+VkShaderModule vka_shader_clip_synth_fs(uint32_t loc, uint32_t plane_mask, char *err, size_t errn);
+void vka_shader_clip_pso_record(int ok, uint64_t compile_ns, uint64_t vs_key, uint64_t fs_key);
+void vka_shader_clip_refusal(uint64_t vs_key, uint64_t fs_key, const char *reason);
+void vka_shader_clip_stats(char *b, size_t n);
 vka_shader *vka_shader_remap(vka_shader *s, uint64_t map);   // a pixel shader with its inputs moved / made constant for another mesh module (vka_spv_input_remap), NULL = refused
 void vka_shader_pfb_hook(void);               // vka_dev.c, once the device's functions are loaded: modules made from then on report their pool reads (vka_tex_pfb_flags)
 VkShaderModule vka_shader_pfb_pick(VkShaderModule m, int a2c, int alpha_func);   // a pixel module given early tests, or its twin without them for a pipeline that needs late ones
@@ -635,8 +744,11 @@ VkShaderModule vka_shader_inst_module(vka_shader *s, uint32_t binding, uint32_t 
 VkShaderModule vka_shader_gs_module(vka_shader *s);   // a geometry shader's module with its memory writes made once per primitive (vka_spv_gs_claim)
 VkShaderModule vka_shader_gs_link_module(vka_shader *gs, vka_shader *vs, vka_shader *fs, int claim);   // with the pixel inputs it does not write added (VK_NULL_HANDLE: none to add)
 #define VKA_GS_CLAIM_BINDING (DMSH_VK_STAGE_GS * DMSH_VK_STAGE_BINDINGS + DMSH_VK_STAGE_BINDINGS - 1)   // set 0: the claim words of such a shader (the stage's last binding)
-VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t smask);
-typedef struct { int variant; uint32_t vin_u, vin_s, fout_u, fout_s; int frz; uint64_t tex_u, tex_s; } vka_texmod_key;   // variant: DMSH_VK_MOD_*; frz: -1 or the folded GL depth
+VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t smask, uint32_t narrow);
+int vka_rt_narrow_on(void);
+uint32_t vka_rt_narrow_mask(const VkFormat *cfmt, uint32_t ncolor);
+VkShaderModule vka_shader_narrow_module(vka_shader *s, int variant, uint32_t narrow);
+typedef struct { int variant; uint32_t vin_u, vin_s, fout_u, fout_s; int frz; uint64_t tex_u, tex_s; uint32_t narrow; } vka_texmod_key;   // variant: DMSH_VK_MOD_*; frz: -1 or the folded GL depth
 VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *k);   // that stage module (vin / fout retypes, the fold) with its textures at tex_u / tex_s retyped; VK_NULL_HANDLE = refused (logged)
 int vka_shader_tex_range(const vka_shader *s);   // the stage's binding range (set 0 bindings range * DMSH_VK_STAGE_BINDINGS + n)
 int vka_shader_fout_retyped(vka_shader *s, uint32_t umask, uint32_t smask);   // 1 when that module is a rewritten one (not the base module it falls back to)   // the base pixel module with those float outputs as uint / int vectors of their bits (vka_spv_fout_retype), made once per masks
@@ -768,12 +880,22 @@ void vka_tex_gw_tbuf(uint64_t dst, uint64_t n);   // PEANUTS: an opaque write ma
 uint64_t vka_tex_gw_other(void);   // PEANUTS: how many writes besides inline updates g_gw has taken (uniform buffer shadows are reused only while it holds)
 int vka_tex_gw_has(void);   // PEANUTS: lock-free check whether any pending GPU writes are tracked
 uint64_t vka_tex_gw_seq(void);   // PEANUTS: the newest GPU write's sequence number
+uint64_t vka_tex_gw_epoch(void); // M8B-2b: lock-free monotonic epoch bumped on g_gw mutations
 int vka_tex_gw_since(uint64_t addr, uint64_t n, uint64_t seq);   // PEANUTS: a GPU write recorded after seq overlaps the range
+int vka_tex_gw_pending_fence(uint64_t addr, uint64_t n, uint64_t since_seq, int *need_flush, uint64_t *wait_fence);
 int vka_tex_gw_tbuf_pending(uint64_t addr, uint64_t n);   // PEANUTS: 1 = such a write over [addr, addr + n) is not done yet: the CPU does not have its bytes
 int vka_tex_gw_overlay(uint64_t addr, uint64_t n, void *out);   // PEANUTS: apply pending gw_t writes over guest bytes already read into out (vka_tex.c)
 int vka_tex_gw_read(uint64_t addr, uint64_t n, void *out);   // [addr, addr + n) as the GPU sees it now (guest RAM + pending gw_t writes); out NULL = only whether known (no opaque write)
 int vka_tex_gml_take(VkDescriptorBufferInfo *bi);  // a raw global memory write log for one draw or dispatch, read when its submission is done (0 = none free)
 void vka_tex_gw_commit(uint64_t fence);
+void vka_tex_gw_sync_cpu_to_gpu(uint64_t addr, uint64_t size, int ro);
+void vka_tex_gw_sync_cpu_to_gpu_src(uint64_t addr, uint64_t size, int ro, int src);
+void vka_mali_up_src_set(int src);
+int vka_mali_up_src_get(void);
+void vka_tex_gw_sync_done(uint64_t done);
+void vka_tex_gw_sync_done_acq(uint64_t done);
+void vka_tex_gw_reconcile_done(uint64_t addr, uint64_t size);
+void vka_tex_gw_drop_pool_range(uint64_t addr, uint64_t size);
 void vka_tex_gw_part(void);   // PEANUTS(upstream-candidate): a part of the submission goes to the queue: the GPU writes recorded so far are on it (vka_tex.c gw_src_overwritten)
 void vka_tex_watch_dispatch(uint64_t key);         // DM_VK_NANSCAN: compute shaders by submission, for the storage watch             // the writes recorded since the last commit belong to this submission
 void vka_nan_draw(uint64_t vs, uint64_t fs);
@@ -809,6 +931,116 @@ void vka_fps_fg(int state, int mult);
 // and the output period for the window's frame rate (0 = frame generation off). Present thread only
 enum { VKA_FG_MAX = 3 };
 int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence, int format,
-                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period);   // PEANUTS(upstream-candidate): acq_s, game_wait_s
+                 double acq_s, double game_wait_s, vka_img **gen, double *hold, double *out_period);
+int vka_fg_should_present_real(void);   // PEANUTS(upstream-candidate): acq_s, game_wait_s
 uint64_t vka_refresh_ns(void);   // vka_present.c: the panel's refresh period in ns from display timing, 0 when not known (present thread)
 #include "vka_tf.h"   // PEANUTS: NVN transform feedback (vka_tf.c)
+
+// M5B.0 bounded diagnostic counters for Mali shadow backend stall, cache, and reupload analysis
+typedef struct {
+    _Atomic uint64_t queue_idle_calls;
+    _Atomic uint64_t queue_idle_ns;
+    _Atomic uint64_t readback_waits;
+    _Atomic uint64_t readback_wait_ns;
+    _Atomic uint64_t sync_cache_hits;
+    _Atomic uint64_t sync_cache_misses;
+    _Atomic uint64_t sync_cache_collisions;
+    _Atomic uint64_t sync_cache_resets;
+    _Atomic uint64_t sync_cache_range_invals;
+    _Atomic uint64_t bytes_to_gpu;
+    _Atomic uint64_t bytes_from_gpu;
+    _Atomic uint64_t gw_range_syncs;
+    _Atomic uint64_t tex_reupload_gw;
+    _Atomic uint64_t tex_reupload_dirty;
+    _Atomic uint64_t tex_reupload_sparse;
+    _Atomic uint64_t tex_reupload_video;
+    // M6C readback attribution & optimization counters
+    _Atomic uint64_t rb_tex_prep_calls;
+    _Atomic uint64_t rb_tex_prep_bytes;
+    _Atomic uint64_t rb_tex_prep_no_img_calls;
+    _Atomic uint64_t rb_tex_prep_no_img_bytes;
+    _Atomic uint64_t rb_mtl_wait_calls;
+    _Atomic uint64_t rb_mtl_wait_bytes;
+    _Atomic uint64_t rb_drop_pool_calls;
+    _Atomic uint64_t rb_drop_pool_bytes;
+    _Atomic uint64_t rb_copy_bt_calls;
+    _Atomic uint64_t rb_copy_bt_bytes;
+    _Atomic uint64_t rb_kind_bytes[4];
+    _Atomic uint64_t rb_tbuf_opaque_bytes;
+    _Atomic uint64_t rb_opt_attempted;
+    _Atomic uint64_t rb_opt_accepted;
+    _Atomic uint64_t rb_opt_rejected;
+    _Atomic uint64_t rb_opt_fallback;
+    _Atomic uint64_t rb_opt_bytes_avoided;
+    // M6D persistent data-authority counters
+    _Atomic uint64_t auth_gpu_ranges;
+    _Atomic uint64_t auth_gpu_bytes;
+    _Atomic uint64_t auth_peak_ranges;
+    _Atomic uint64_t auth_peak_bytes;
+    _Atomic uint64_t auth_evictions;
+    _Atomic uint64_t auth_surviving_resets;
+    _Atomic uint64_t auth_stale_uploads_prevented;
+    _Atomic uint64_t auth_upload_bytes_avoided;
+    _Atomic uint64_t auth_transitions;
+    _Atomic uint64_t auth_unknown_fallbacks;
+    _Atomic uint64_t auth_alias_fallbacks;
+    _Atomic uint64_t auth_cpu_ns;
+    // M6E.1 upload attribution counters (active only when DM_VK_MALI_UPLOAD_ATTRIB=1)
+    _Atomic uint64_t up_calls[8];
+    _Atomic uint64_t up_req_bytes[8];
+    _Atomic uint64_t up_xfer_bytes[8];
+    _Atomic uint64_t up_unchanged_bytes[8];
+    _Atomic uint64_t up_cpu_ns[8];
+    _Atomic uint64_t tex_gw_tbuf_calls;
+    _Atomic uint64_t tex_gw_tbuf_bytes;
+    _Atomic uint64_t tex_dirty_scans;
+    _Atomic uint64_t tex_dirty_imgs;
+    _Atomic uint64_t tex_dirty_clean;
+    _Atomic uint64_t tex_dirty_hits;
+    // M6E.2 upload optimization counters (active when DM_VK_MALI_UPLOAD_OPT=1)
+    _Atomic uint64_t upload_opt_hits;
+    _Atomic uint64_t upload_opt_dirty_misses;
+    _Atomic uint64_t upload_opt_bytes_avoided;
+    // M6F architecture-aware optimization counters (active when DM_VK_MALI_ARCH_OPT=1)
+    _Atomic uint64_t arch_opt_pass_splits_avoided;
+    _Atomic uint64_t arch_opt_chunk_splits_avoided;
+    // M8B-3b / M8B-4b barrier dedup and TBDR storeOp=DONT_CARE counters
+    _Atomic uint64_t mali_bar_dedup;
+    _Atomic uint64_t mali_tbdr_store_dont_care;
+} vka_m5b_diag_t;
+enum {
+    M6E_SRC_TEX_UP = 0,
+    M6E_SRC_UBO = 1,
+    M6E_SRC_SSBO = 2,
+    M6E_SRC_TBUF = 3,
+    M6E_SRC_VERTEX = 4,
+    M6E_SRC_INDEX = 5,
+    M6E_SRC_INDIRECT = 6,
+    M6E_SRC_EXEC_COPY = 7,
+    M6E_SRC_N = 8
+};
+extern vka_m5b_diag_t g_m5b_diag;
+void vka_m5b_diag_log(const char *tag);
+enum {
+    M6DF_FT_NONE = 0,
+    M6DF_FT_RESET,
+    M6DF_FT_MARK_GPU,
+    M6DF_FT_CLEAR_AUTH,
+    M6DF_FT_RECONCILE,
+    M6DF_FT_RO_SKIP_AUTH,
+    M6DF_FT_PRESERVE_SKIP_AUTH,
+    M6DF_FT_RB_SKIP_WAIT,
+    M6DF_FT_RB_SKIP_PREP,
+    M6DF_FT_RB_SYNC,
+    M6DF_FT_POOL_ADD,
+    M6DF_FT_POOL_DEL,
+    M6DF_FT_INDIRECT
+};
+void vka_mali_ft_rec(uint16_t op, uint16_t flags, uint64_t addr, uint64_t size);
+void vka_mali_ft_dump(const char *why, uint32_t max_events);
+void vka_m5b_stall_dump(uint64_t fence);
+void vka_m5b_note_draw(uint64_t vs, uint64_t fs, uint64_t ind_addr);
+void vka_m5b_note_dispatch(uint64_t cs, uint64_t ind_addr);
+void vka_m5c_step_begin(VkCommandBuffer cb, char kind, uint32_t a, uint32_t b, uint32_t c, uint64_t key, uint64_t key2);
+void vka_m5c_step_end(VkCommandBuffer cb, uint32_t val);
+int vka_m5c_is_stall_key(uint64_t key);

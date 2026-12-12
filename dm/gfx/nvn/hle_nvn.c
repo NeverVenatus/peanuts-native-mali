@@ -577,6 +577,9 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
     else if (o->mem) {
         mtl_pool_add(o->mem, o->size); pool_check_big_align(o);
+#ifdef __ANDROID__
+        if (o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) mtl_pool_set_cpu_no_access(o->mem, o->size, 1);   // [MALI-EXT] CPU_NO_ACCESS pools: staging skips the shadow (vka_mem.c)
+#endif
         // File-backed pools (vka_mem.c, DM_MEM_FILEBACK; shader code by default on Android): kind 1 shader code, 2 a pool that may hold texture storage (not physical, virtual or compressible)
         int fbk = (o->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) ? 1 : !(o->flags & (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE)) ? 2 : 0;
         if (fbk) dm_gfx_pool_fileback(o->mem, o->size, fbk);
@@ -2255,6 +2258,48 @@ __attribute__((weak)) uint64_t vka_panel_tick(uint64_t period_ns) { return perio
 __attribute__((weak)) void vka_tex_follow_line(unsigned long long frame) { (void)frame; }   // texture follow's per-window line (Android vka_tex.c)
 __attribute__((weak)) void nvn_tex_follow_counts(uint64_t *c) { memset(c, 0, NVN_TF_N * sizeof *c); }   // its cumulative decisions (vka_texfollow.h VKA_TF_*)
 __attribute__((weak)) void vka_panel_line(unsigned long long frame, const double *iv_ms, unsigned n, uint64_t nominal_ns, uint64_t tick_ns) { (void)frame; (void)iv_ms; (void)n; (void)nominal_ns; (void)tick_ns; }
+__attribute__((weak)) void vka_panel_late_consec(unsigned *mx) { if (mx) *mx = 0; }
+
+/* M6G: lightweight buffered per-frame smoothness telemetry (game frame time & actual display intervals) */
+enum { M6G_CAP = 65536 };
+static float g_m6g_game[M6G_CAP], g_m6g_disp[M6G_CAP];
+static unsigned g_m6g_ng, g_m6g_nd, g_m6g_consec_max_cum;
+static int fcmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static void m6g_stats_calc(const float *src, unsigned n, double *avg_fps, double *low1_fps, double *low01_fps,
+                           double *p50, double *p90, double *p95, double *p99, double *p999,
+                           unsigned *gt40, unsigned *gt50, unsigned *gt66, unsigned *gt100, unsigned hist[7]) {
+    *avg_fps = *low1_fps = *low01_fps = *p50 = *p90 = *p95 = *p99 = *p999 = 0;
+    *gt40 = *gt50 = *gt66 = *gt100 = 0;
+    memset(hist, 0, 7 * sizeof(unsigned));
+    if (!n) return;
+    float *s = malloc((size_t)n * sizeof *s);
+    if (!s) return;
+    double sum = 0;
+    for (unsigned i = 0; i < n; i++) {
+        float x = src[i]; s[i] = x; sum += x;
+        if (x > 40.0f) (*gt40)++;
+        if (x > 50.0f) (*gt50)++;
+        if (x > 66.67f) (*gt66)++;
+        if (x > 100.0f) (*gt100)++;
+        int b = x <= 20.0f ? 0 : x <= 34.0f ? 1 : x <= 40.0f ? 2 : x <= 50.0f ? 3 : x <= 66.67f ? 4 : x <= 100.0f ? 5 : 6;
+        hist[b]++;
+    }
+    qsort(s, n, sizeof *s, fcmp);
+    *avg_fps = sum > 0 ? (1000.0 * n) / sum : 0;
+    unsigned k1 = n / 100; if (k1 < 1) k1 = 1;
+    unsigned k01 = n / 1000; if (k01 < 1) k01 = 1;
+    double s1 = 0, s01 = 0;
+    for (unsigned i = n - k1; i < n; i++) s1 += s[i];
+    for (unsigned i = n - k01; i < n; i++) s01 += s[i];
+    *low1_fps = s1 > 0 ? (1000.0 * k1) / s1 : 0;
+    *low01_fps = s01 > 0 ? (1000.0 * k01) / s01 : 0;
+    *p50 = s[n / 2];
+    *p90 = s[(n * 90) / 100 < n ? (n * 90) / 100 : n - 1];
+    *p95 = s[(n * 95) / 100 < n ? (n * 95) / 100 : n - 1];
+    *p99 = s[(n * 99) / 100 < n ? (n * 99) / 100 : n - 1];
+    *p999 = s[(n * 999) / 1000 < n ? (n * 999) / 1000 : n - 1];
+    free(s);
+}
 static uint64_t g_pace_nominal, g_pace_tick;
 static void tsummary(uint64_t frame) {
     char line[1024]; size_t o = 0;
@@ -2281,6 +2326,27 @@ static void tsummary(uint64_t frame) {
       double br = dm_brightness_now();   // footprint / brightness are carried on the on-screen present row: does not depend on the tick-entry observation gate (camp runs have it too)
       if (k) { qsort(v, k, sizeof *v, dcmp); LOG("[nvn] on-screen up to frame %llu: %u frames, dropped %u (discarded %u), p99 %.2f ms; footprint %.0f MiB; brightness %.2f; thermal %d", frame, k + discard, drop, discard, v[(k * 99) / 100 < k ? (k * 99) / 100 : k - 1], fp, br, dm_thermal_now()); }
       vka_panel_line(frame, g_pres_iv, n, g_pace_nominal, g_pace_tick);   // PEANUTS: the panel's period, the pacer's source, on-screen intervals in refreshes
+      { unsigned cmax = 0; vka_panel_late_consec(&cmax); if (cmax > g_m6g_consec_max_cum) g_m6g_consec_max_cum = cmax;
+        unsigned ng_w = g_tn[0] < TWIN ? g_tn[0] : TWIN;
+        float w_game[TWIN], w_disp[TWIN]; unsigned nd_w = 0;
+        for (unsigned i = 0; i < ng_w; i++) { float x = (float)g_tw[0][i]; w_game[i] = x; if (g_m6g_ng < M6G_CAP) g_m6g_game[g_m6g_ng++] = x; }
+        for (unsigned i = 0; i < n; i++) if (g_pres_iv[i] > 0) { float x = (float)g_pres_iv[i]; w_disp[nd_w++] = x; if (g_m6g_nd < M6G_CAP) g_m6g_disp[g_m6g_nd++] = x; }
+        double af, l1, l01, p50, p90, p95, p99, p999; unsigned g40, g50, g66, g100, h[7];
+        m6g_stats_calc(w_game, ng_w, &af, &l1, &l01, &p50, &p90, &p95, &p99, &p999, &g40, &g50, &g66, &g100, h);
+        double daf, dl1, dl01, dp50, dp90, dp95, dp99, dp999; unsigned dg40, dg50, dg66, dg100, dh[7];
+        m6g_stats_calc(w_disp, nd_w, &daf, &dl1, &dl01, &dp50, &dp90, &dp95, &dp99, &dp999, &dg40, &dg50, &dg66, &dg100, dh);
+        LOG("[nvn] m6g_smooth_win frame %llu: game(%u) avg=%.2f 1%%low=%.2f 0.1%%low=%.2f p50/90/95/99/99.9=%.2f/%.2f/%.2f/%.2f/%.2f >40/50/66/100=%u/%u/%u/%u; "
+            "disp(%u) avg=%.2f 1%%low=%.2f p50/90/95/99/99.9=%.2f/%.2f/%.2f/%.2f/%.2f >40/50/66/100=%u/%u/%u/%u consec_late_max=%u",
+            frame, ng_w, af, l1, l01, p50, p90, p95, p99, p999, g40, g50, g66, g100,
+            nd_w, daf, dl1, dp50, dp90, dp95, dp99, dp999, dg40, dg50, dg66, dg100, cmax);
+        if (frame % 900 == 0 && g_m6g_ng > 0) {
+            m6g_stats_calc(g_m6g_game, g_m6g_ng, &af, &l1, &l01, &p50, &p90, &p95, &p99, &p999, &g40, &g50, &g66, &g100, h);
+            m6g_stats_calc(g_m6g_disp, g_m6g_nd, &daf, &dl1, &dl01, &dp50, &dp90, &dp95, &dp99, &dp999, &dg40, &dg50, &dg66, &dg100, dh);
+            LOG("[nvn] m6g_smooth_cum frame %llu: game(%u) avg=%.2f 1%%low=%.2f 0.1%%low=%.2f p50/90/95/99/99.9=%.2f/%.2f/%.2f/%.2f/%.2f >40/50/66/100=%u/%u/%u/%u hist=[%u,%u,%u,%u,%u,%u,%u]; "
+                "disp(%u) avg=%.2f 1%%low=%.2f 0.1%%low=%.2f p50/90/95/99/99.9=%.2f/%.2f/%.2f/%.2f/%.2f >40/50/66/100=%u/%u/%u/%u hist=[%u,%u,%u,%u,%u,%u,%u] consec_late_max=%u",
+                frame, g_m6g_ng, af, l1, l01, p50, p90, p95, p99, p999, g40, g50, g66, g100, h[0], h[1], h[2], h[3], h[4], h[5], h[6],
+                g_m6g_nd, daf, dl1, dl01, dp50, dp90, dp95, dp99, dp999, dg40, dg50, dg66, dg100, dh[0], dh[1], dh[2], dh[3], dh[4], dh[5], dh[6], g_m6g_consec_max_cum);
+        } }
       g_presn = 0; }
     power_line(frame);
     { static uint64_t pi, pc, pd, pf; uint64_t ci = atomic_load(&g_cum_sub_instr), cc = atomic_load(&g_cum_sub_cpu_ns), ps_, dr_; mtl_stats(&ps_, &dr_);   // translation layer

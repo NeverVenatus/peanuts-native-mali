@@ -2308,3 +2308,1187 @@ done:
     return o.w;
 }
 // PEANUTS end
+
+// PEANUTS(mali-port M4B): preserve low 8/16 bits (and sign-extend SINT) on integer fragment outputs targeting narrow 8/16-bit RTs (Mali saturates instead of wrapping)
+enum { OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196, OpBitwiseAnd = 199 };
+uint32_t *vka_spv_fout_narrow(const uint32_t *w, size_t nw, uint32_t narrow_mask, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { if (err && errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    if (!narrow_mask || nw < 5 || w[0] != 0x07230203) return NULL;
+    uint32_t bound = w[3], *loc = calloc(bound, 4), *ty = calloc(bound, 4), *ptee = calloc(bound, 4);
+    uint8_t *vmode = calloc(bound, 1), *vcomp = calloc(bound, 1);
+    vec_t o = {0};
+    if (!loc || !ty || !ptee || !vmode || !vcomp) FAIL("out of memory");
+    for (uint32_t i = 0; i < bound; i++) loc[i] = ~0u;
+    uint32_t t_int[2] = {0}, t_ivec[2][5] = {{0}};
+    size_t first_fn = nw;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op == OpDecorate && len >= 4 && w[i + 2] == DecLocation && w[i + 1] < bound) loc[w[i + 1]] = w[i + 3];
+        else if (op == OpTypeInt && len >= 4 && w[i + 2] == 32 && w[i + 1] < bound) { int c = w[i + 3] ? 1 : 0; t_int[c] = w[i + 1]; ty[w[i + 1]] = (uint32_t)((c + 1) << 4 | 1); }
+        else if (op == OpTypeVector && len >= 4 && w[i + 3] >= 2 && w[i + 3] <= 4 && w[i + 1] < bound) {
+            for (int c = 0; c < 2; c++) if (w[i + 2] == t_int[c] && t_int[c]) { t_ivec[c][w[i + 3]] = w[i + 1]; ty[w[i + 1]] = (uint32_t)((c + 1) << 4 | w[i + 3]); }
+        }
+        else if (op == OpTypePointer && len >= 4 && w[i + 2] == SCOutput && w[i + 1] < bound) ptee[w[i + 1]] = w[i + 3];
+        else if (op == OpFunction && first_fn == nw) first_fn = i;
+        i += len;
+    }
+    for (int c = 0; c < 2; c++) t_ivec[c][1] = t_int[c];
+    int any = 0; uint32_t need_vec[2] = {0}, need_val[5] = {0};
+    for (size_t i = 5; i < first_fn;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 1] < bound && w[i + 2] < bound) {
+            uint32_t id = w[i + 2], l = loc[id], pt = ptee[w[i + 1]], inf = pt < bound ? ty[pt] : 0;
+            uint32_t mode = l < 8 ? ((narrow_mask >> (3 * l)) & 7u) : 0;
+            if (mode >= 1 && mode <= 4 && inf) {
+                int c = (inf >> 4) - 1, n = (int)(inf & 15);
+                if ((mode <= 2 && c == 0) || (mode >= 3 && c == 1)) {
+                    vmode[id] = (uint8_t)(mode | 16); vcomp[id] = (uint8_t)n; any = 1;
+                    need_val[mode] |= 1u << n; need_vec[c] |= 1u << n;
+                }
+            }
+        }
+        i += len;
+    }
+    if (!any) { free(loc); free(ty); free(ptee); free(vmode); free(vcomp); return NULL; }
+    static const uint32_t mvals[5] = {0, 0xffu, 0xffffu, 24u, 16u};
+    uint32_t nb = bound, cid[5] = {0}, vid[5][5] = {{0}};
+    for (int m = 1; m <= 4; m++) if (need_val[m]) {
+        int c = m >= 3 ? 1 : 0;
+        if (!t_int[c]) FAIL("missing int32 type");
+        cid[m] = nb++;
+        for (int n = 2; n <= 4; n++) if (need_val[m] >> n & 1) { if (!t_ivec[c][n]) FAIL("missing ivec type"); vid[m][n] = nb++; }
+        vid[m][1] = cid[m];
+    }
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
+        if (i == first_fn) {
+            for (int m = 1; m <= 4; m++) if (cid[m]) {
+                int c = m >= 3 ? 1 : 0;
+                uint32_t x[4] = {4u << 16 | OpConstant, t_int[c], cid[m], mvals[m]}; if (!put_n(&o, x, 4)) FAIL("out of memory");
+                for (int n = 2; n <= 4; n++) if (vid[m][n]) {
+                    uint32_t cc[7] = {(uint32_t)(3 + n) << 16 | OpConstantComposite, t_ivec[c][n], vid[m][n], cid[m], cid[m], cid[m], cid[m]};
+                    if (!put_n(&o, cc, (size_t)(3 + n))) FAIL("out of memory");
+                }
+            }
+        }
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 3] < bound && (vmode[w[i + 3]] & 16)) {
+            uint32_t r = w[i + 2];
+            if (r < bound) { vmode[r] = vmode[w[i + 3]] & 7; vcomp[r] = 1; need_val[vmode[r]] |= 2u; }
+        }
+        if (op == OpStore && len >= 3 && w[i + 1] < bound && (vmode[w[i + 1]] & 7)) {
+            uint32_t ptr = w[i + 1], mode = vmode[ptr] & 7, n = vcomp[ptr] ? vcomp[ptr] : 1;
+            int c = mode >= 3 ? 1 : 0; uint32_t vt = t_ivec[c][n], kc = vid[mode][n];
+            if (vt && kc) {
+                if (mode <= 2) {
+                    uint32_t t1 = nb++;
+                    uint32_t and_op[5] = {5u << 16 | OpBitwiseAnd, vt, t1, w[i + 2], kc};
+                    if (!put_n(&o, and_op, 5) || !put_n(&o, in, len)) FAIL("out of memory");
+                    o.w[o.n - len + 2] = t1;
+                } else {
+                    uint32_t t1 = nb++, t2 = nb++;
+                    uint32_t shl[5] = {5u << 16 | OpShiftLeftLogical, vt, t1, w[i + 2], kc};
+                    uint32_t sar[5] = {5u << 16 | OpShiftRightArithmetic, vt, t2, t1, kc};
+                    if (!put_n(&o, shl, 5) || !put_n(&o, sar, 5) || !put_n(&o, in, len)) FAIL("out of memory");
+                    o.w[o.n - len + 2] = t2;
+                }
+                i += len; continue;
+            }
+        }
+        if (!put_n(&o, in, len)) FAIL("out of memory");
+        i += len;
+    }
+    o.w[3] = nb;
+    free(loc); free(ty); free(ptee); free(vmode); free(vcomp);
+    *out_nw = o.n; return o.w;
+fail:
+    free(loc); free(ty); free(ptee); free(vmode); free(vcomp); free(o.w);
+    return NULL;
+#undef FAIL
+}
+
+// ============================================================================
+// PEANUTS(mali-port IC-G19): General SPIR-V BuiltIn ClipDistance Lowering
+// ============================================================================
+// Converts supported static plane-0 BuiltIn ClipDistance writes in a vertex
+// shader into an ordinary floating-point varying Output (Location L, Component 0),
+// paired with either a synthesized minimal discard-only fragment shader (for
+// VS-only depth passes) or a prologue discard injected at the entry of an
+// existing fragment shader (before observable body ops, after Function-scope
+// OpVariables, preserving OpPhi predecessor labels).
+//
+// Known limitation (IC-G18G-R Phase D): On ARM Mali-G925 stock r49p1, nonfinite
+// NaN smooth varying inputs are not discarded even with OpFUnordLessThan. We do
+// not inject speculative NaN sanitization that could alter valid finite geometry.
+enum {
+    CLIP_OP_NOP = 0, CLIP_OP_LINE = 8, CLIP_OP_MEMORY_MODEL = 14, CLIP_OP_ENTRYPOINT = 15,
+    CLIP_OP_EXECMODE = 16, CLIP_OP_CAPABILITY = 17, CLIP_OP_TYPE_VOID = 19, CLIP_OP_TYPE_BOOL = 20,
+    CLIP_OP_TYPE_INT = 21, CLIP_OP_TYPE_FLOAT = 22, CLIP_OP_TYPE_VECTOR = 23, CLIP_OP_TYPE_MATRIX = 24,
+    CLIP_OP_TYPE_ARRAY = 28, CLIP_OP_TYPE_STRUCT = 30, CLIP_OP_TYPE_POINTER = 32, CLIP_OP_TYPE_FUNCTION = 33,
+    CLIP_OP_CONSTANT = 43, CLIP_OP_CONSTANT_NULL = 46, CLIP_OP_FUNCTION = 54, CLIP_OP_FUNCTION_END = 56,
+    CLIP_OP_FUNCTION_CALL = 57, CLIP_OP_VARIABLE = 59, CLIP_OP_LOAD = 61, CLIP_OP_STORE = 62,
+    CLIP_OP_COPY_MEMORY = 63, CLIP_OP_COPY_MEMORY_SIZED = 64, CLIP_OP_ACCESS_CHAIN = 65,
+    CLIP_OP_INBOUNDS_ACCESS_CHAIN = 66, CLIP_OP_PTR_ACCESS_CHAIN = 67,
+    CLIP_OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87, CLIP_OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD = 89,
+    CLIP_OP_IMAGE_WRITE = 99, CLIP_OP_IMAGE_QUERY_LOD = 104,
+    CLIP_OP_LOGICAL_OR = 166, CLIP_OP_F_UNORD_LESS_THAN = 185,
+    CLIP_OP_DPDX = 207, CLIP_OP_DPDY = 208, CLIP_OP_FWIDTH = 209,
+    CLIP_OP_DPDX_FINE = 210, CLIP_OP_DPDY_FINE = 211, CLIP_OP_FWIDTH_FINE = 212,
+    CLIP_OP_DPDX_COARSE = 213, CLIP_OP_DPDY_COARSE = 214, CLIP_OP_FWIDTH_COARSE = 215,
+    CLIP_OP_CONTROL_BARRIER = 224, CLIP_OP_ATOMIC_LOAD = 227, CLIP_OP_ATOMIC_STORE = 228,
+    CLIP_OP_ATOMIC_END = 243, CLIP_OP_PHI = 245, CLIP_OP_SELECTION_MERGE = 247, CLIP_OP_LABEL = 248,
+    CLIP_OP_BRANCH = 249, CLIP_OP_BRANCH_CONDITIONAL = 250, CLIP_OP_KILL = 252, CLIP_OP_RETURN = 253,
+    CLIP_OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD = 305, CLIP_OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD = 307,
+    CLIP_OP_NO_LINE = 317, CLIP_OP_EXECMODE_ID = 331,
+    CLIP_OP_GNU_FIRST = 333, CLIP_OP_GNU_LAST = 368,
+    CLIP_OP_BEGIN_INTERLOCK = 5364,
+};
+enum {
+    CLIP_SC_INPUT = 1, CLIP_SC_OUTPUT = 3, CLIP_SC_FUNCTION = 7, CLIP_SC_STORAGE_BUFFER = 12,
+    CLIP_DEC_BUILTIN = 11, CLIP_DEC_LOCATION = 30, CLIP_DEC_COMPONENT = 31,
+    CLIP_BI_CLIP_DISTANCE = 3, CLIP_BI_CULL_DISTANCE = 4, CLIP_BI_FRAG_DEPTH = 22,
+    CLIP_CAP_SHADER = 1, CLIP_CAP_CLIP_DISTANCE = 32, CLIP_CAP_CULL_DISTANCE = 33,
+    CLIP_EM_VERTEX = 0, CLIP_EM_FRAGMENT = 4,
+    CLIP_XM_ORIGIN_UPPER_LEFT = 7, CLIP_XM_EARLY_FRAGMENT_TESTS = 9, CLIP_XM_DEPTH_REPLACING = 12,
+    CLIP_XM_PIXEL_INTERLOCK_ORDERED = 5366, CLIP_XM_SHADING_RATE_INTERLOCK_UNORDERED = 5371,
+};
+
+typedef struct {
+    uint32_t id;
+    size_t start_w;
+    size_t end_w;
+    uint8_t reachable;
+} clip_fn_t;
+
+typedef struct {
+    const uint32_t *w;
+    size_t nw;
+    uint32_t bound;
+    size_t *def;        // word offset of declaration before first_fn (0 = none)
+    uint32_t *rtype;    // result type for constants / variables
+    uint32_t *cval;     // 32-bit OpConstant payload
+    uint8_t *is_const;  // 1 = OpConstant, 2 = OpConstantNull
+    int32_t *var_loc;   // OpDecorate Location (-1 = none)
+    int32_t *var_comp;  // OpDecorate Component (-1 = none)
+    int32_t *var_bi;    // OpDecorate BuiltIn (-1 = none)
+    int8_t *clip_ac;    // -1 = not a clip access chain, 0..7 = static plane index
+    uint8_t *ac_reach;  // 1 = clip_ac defined in reachable function
+    clip_fn_t *fns;
+    size_t nfns;
+    size_t ep_at;
+    size_t first_decl;  // word index of first type/const/global-var (section 9)
+    size_t first_fn;    // word index of first OpFunction (section 10)
+    uint32_t entry_fn;
+    uint32_t n_eps;
+    uint32_t f32_ty, bool_ty, out_f32_ptr, in_f32_ptr, zero_f32;
+    uint32_t st_id;     // gl_PerVertex struct containing BuiltIn ClipDistance
+    uint32_t clip_m;    // member index of BuiltIn ClipDistance (~0u if none)
+    uint32_t cull_m;    // member index of BuiltIn CullDistance (~0u if none)
+    uint32_t pv_ptr;    // OpTypePointer Output st_id
+    uint32_t pv_var;    // OpVariable pv_ptr Output
+    uint32_t clip_var;  // standalone Output BuiltIn ClipDistance variable (0 if struct member)
+    uint32_t cull_var;  // standalone BuiltIn CullDistance variable
+    uint8_t st_shared;
+    uint8_t non_trailing;
+    uint8_t empty_after_trim;
+    uint8_t pv_has_init;
+    uint8_t clip_oob;
+    uint8_t unreachable_clip;
+    uint8_t bad_chain;
+} clip_ctx_t;
+
+static void clip_ctx_free(clip_ctx_t *c) {
+    free(c->def); free(c->rtype); free(c->cval); free(c->is_const);
+    free(c->var_loc); free(c->var_comp); free(c->var_bi);
+    free(c->clip_ac); free(c->ac_reach); free(c->fns);
+    memset(c, 0, sizeof *c);
+}
+
+static int clip_is_decl_sec(uint32_t op) {
+    return (op >= 19 && op <= 52) || op == CLIP_OP_VARIABLE || op == 1 /* OpUndef */;
+}
+
+static int clip_is_int32_const(const clip_ctx_t *c, uint32_t id, uint32_t *val) {
+    if (!id || id >= c->bound || c->is_const[id] != 1) return 0;
+    uint32_t ty = c->rtype[id];
+    if (!ty || ty >= c->bound || !c->def[ty]) return 0;
+    const uint32_t *tw = c->w + c->def[ty];
+    uint32_t top = tw[0] & 0xffffu, tlen = tw[0] >> 16;
+    if (top != CLIP_OP_TYPE_INT || tlen < 4 || tw[2] != 32u) return 0;
+    if (val) *val = c->cval[id];
+    return 1;
+}
+
+static int clip_is_f32_zero(const clip_ctx_t *c, uint32_t id) {
+    if (!id || id >= c->bound) return 0;
+    if (c->is_const[id] == 2) return c->f32_ty && c->rtype[id] == c->f32_ty;
+    if (c->is_const[id] == 1) return c->f32_ty && c->rtype[id] == c->f32_ty && c->cval[id] == 0u;
+    return 0;
+}
+
+// Compute number of Vulkan interface locations and component width of a type.
+// Returns 1 on success, 0 if unsupported/malformed.
+static int clip_type_span(const clip_ctx_t *c, uint32_t tid, uint32_t *nlocs, uint32_t *ncomps, int depth) {
+    if (depth > 8 || !tid || tid >= c->bound || !c->def[tid]) return 0;
+    const uint32_t *d = c->w + c->def[tid];
+    uint32_t op = d[0] & 0xffffu, len = d[0] >> 16;
+    if (op == CLIP_OP_TYPE_BOOL) { *nlocs = 1; *ncomps = 1; return 1; }
+    if (op == CLIP_OP_TYPE_FLOAT && len >= 3) {
+        if (d[2] == 64u) { *nlocs = 1; *ncomps = 2; return 1; }
+        if (d[2] == 16u || d[2] == 32u) { *nlocs = 1; *ncomps = 1; return 1; }
+        return 0;
+    }
+    if (op == CLIP_OP_TYPE_INT && len >= 4) {
+        if (d[2] == 64u) { *nlocs = 1; *ncomps = 2; return 1; }
+        if (d[2] == 8u || d[2] == 16u || d[2] == 32u) { *nlocs = 1; *ncomps = 1; return 1; }
+        return 0;
+    }
+    if (op == CLIP_OP_TYPE_VECTOR && len >= 4) {
+        uint32_t el = 0, ec = 0;
+        if (!clip_type_span(c, d[2], &el, &ec, depth + 1) || el != 1) return 0;
+        uint32_t cnt = d[3];
+        if (cnt < 2 || cnt > 4) return 0;
+        uint32_t tot = ec * cnt;
+        if (tot <= 4) { *nlocs = 1; *ncomps = tot; return 1; }
+        *nlocs = (tot + 3u) / 4u; *ncomps = 4; return 1;
+    }
+    if (op == CLIP_OP_TYPE_MATRIX && len >= 4) {
+        uint32_t cl = 0, cc = 0;
+        if (!clip_type_span(c, d[2], &cl, &cc, depth + 1)) return 0;
+        uint32_t cols = d[3];
+        if (cols < 2 || cols > 4 || cl > 16) return 0;
+        *nlocs = cols * cl; *ncomps = 4; return 1;
+    }
+    if (op == CLIP_OP_TYPE_ARRAY && len >= 4) {
+        uint32_t el = 0, ec = 0, alen = 0;
+        if (!clip_is_int32_const(c, d[3], &alen) || !alen || alen > 64u) return 0;
+        if (!clip_type_span(c, d[2], &el, &ec, depth + 1) || el > 64u) return 0;
+        if (alen * el > 64u) return 0;
+        *nlocs = alen * el;
+        *ncomps = el > 1 ? 4u : ec;
+        return 1;
+    }
+    if (op == CLIP_OP_TYPE_STRUCT && len >= 2) {
+        uint32_t tot_locs = 0;
+        for (uint32_t m = 2; m < len; m++) {
+            uint32_t ml = 0, mc = 0;
+            if (!clip_type_span(c, d[m], &ml, &mc, depth + 1)) return 0;
+            tot_locs += ml;
+            if (tot_locs > 64u) return 0;
+        }
+        *nlocs = tot_locs; *ncomps = 4; return 1;
+    }
+    return 0;
+}
+
+static void clip_mark_loc(uint64_t *loc_mask, uint8_t comp_mask[64], uint32_t loc, uint32_t comp, uint32_t nlocs, uint32_t ncomps, uint32_t *unsupported) {
+    if (comp > 3u || !nlocs || !ncomps || loc >= 64u || loc + nlocs > 64u) { *unsupported = 1; return; }
+    if (nlocs == 1 && comp + ncomps > 4u) { *unsupported = 1; return; }
+    for (uint32_t k = 0; k < nlocs; k++) {
+        uint32_t L = loc + k;
+        *loc_mask |= (1ULL << L);
+        if (nlocs == 1 || ncomps < 4u) {
+            uint8_t bits = 0;
+            for (uint32_t b = 0; b < ncomps && comp + b < 4u; b++) bits |= (uint8_t)(1u << (comp + b));
+            comp_mask[L] |= bits;
+        } else {
+            comp_mask[L] = 0x0fu;
+        }
+    }
+}
+
+static int clip_mark_io_var(const clip_ctx_t *c, uint32_t var_id, uint32_t pt_id, uint32_t sc, vka_spv_clip_info *info) {
+    uint64_t *lmask = (sc == CLIP_SC_OUTPUT) ? &info->out_loc_mask : &info->in_loc_mask;
+    uint8_t *cmask = (sc == CLIP_SC_OUTPUT) ? info->out_comp_mask : info->in_comp_mask;
+    if (c->var_bi[var_id] >= 0) return 1; // standalone BuiltIn
+    if (!pt_id || pt_id >= c->bound || !c->def[pt_id]) { info->has_unsupported_iface = 1; return 0; }
+    const uint32_t *pw = c->w + c->def[pt_id];
+    if ((pw[0] & 0xffffu) != CLIP_OP_TYPE_POINTER || (pw[0] >> 16) < 4) { info->has_unsupported_iface = 1; return 0; }
+    uint32_t ptee = pw[3];
+    if (!ptee || ptee >= c->bound || !c->def[ptee]) { info->has_unsupported_iface = 1; return 0; }
+    const uint32_t *tw = c->w + c->def[ptee];
+    uint32_t top = tw[0] & 0xffffu, tlen = tw[0] >> 16;
+
+    // Struct / interface block: inspect per-member BuiltIn / Location / Component decorations
+    if (top == CLIP_OP_TYPE_STRUCT) {
+        uint32_t nm = tlen >= 2 ? tlen - 2 : 0;
+        if (nm > 128u) { info->has_unsupported_iface = 1; return 0; }
+        int32_t m_bi[128], m_loc[128], m_comp[128];
+        for (uint32_t m = 0; m < nm; m++) { m_bi[m] = -1; m_loc[m] = -1; m_comp[m] = 0; }
+        for (size_t i = 5; i < c->first_decl;) {
+            uint32_t op = c->w[i] & 0xffffu, len = c->w[i] >> 16;
+            if (op == OpMemberDecorate && len >= 5 && c->w[i + 1] == ptee && c->w[i + 2] < nm) {
+                uint32_t mi = c->w[i + 2], dec = c->w[i + 3];
+                if (dec == CLIP_DEC_BUILTIN) m_bi[mi] = (int32_t)c->w[i + 4];
+                else if (dec == CLIP_DEC_LOCATION) m_loc[mi] = (int32_t)c->w[i + 4];
+                else if (dec == CLIP_DEC_COMPONENT) m_comp[mi] = (int32_t)c->w[i + 4];
+            }
+            i += len;
+        }
+        int32_t cur_loc = c->var_loc[var_id];
+        for (uint32_t m = 0; m < nm; m++) {
+            if (m_bi[m] >= 0) continue;
+            if (m_loc[m] >= 0) cur_loc = m_loc[m];
+            if (cur_loc < 0) { info->has_unsupported_iface = 1; return 0; }
+            uint32_t ml = 0, mc = 0;
+            if (!clip_type_span(c, tw[2 + m], &ml, &mc, 0)) { info->has_unsupported_iface = 1; return 0; }
+            uint32_t unsup = 0;
+            clip_mark_loc(lmask, cmask, (uint32_t)cur_loc, (uint32_t)m_comp[m], ml, mc, &unsup);
+            if (unsup) { info->has_unsupported_iface = 1; return 0; }
+            cur_loc += (int32_t)ml;
+        }
+        return 1;
+    }
+
+    // Non-struct Input/Output variable must carry Location
+    if (c->var_loc[var_id] < 0) { info->has_unsupported_iface = 1; return 0; }
+    uint32_t nl = 0, nc = 0;
+    if (!clip_type_span(c, ptee, &nl, &nc, 0)) { info->has_unsupported_iface = 1; return 0; }
+    uint32_t comp = c->var_comp[var_id] >= 0 ? (uint32_t)c->var_comp[var_id] : 0u;
+    uint32_t unsup = 0;
+    clip_mark_loc(lmask, cmask, (uint32_t)c->var_loc[var_id], comp, nl, nc, &unsup);
+    if (unsup) { info->has_unsupported_iface = 1; return 0; }
+    return 1;
+}
+
+static int clip_analyze(const uint32_t *w, size_t nw, clip_ctx_t *c, vka_spv_clip_info *info) {
+    memset(c, 0, sizeof *c);
+    memset(info, 0, sizeof *info);
+    info->status = VKA_SPV_CLIP_ERROR;
+    info->exec_model = ~0u;
+    c->w = w; c->nw = nw; c->clip_m = ~0u; c->cull_m = ~0u;
+
+    if (!w || nw < 5 || w[0] != 0x07230203u) {
+        snprintf(info->reason, sizeof info->reason, "invalid_spirv_header");
+        return 0;
+    }
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 22)) {
+        snprintf(info->reason, sizeof info->reason, "invalid_id_bound");
+        return 0;
+    }
+    c->bound = bound;
+
+    // Validate instruction framing and locate sections & functions
+    size_t nfns = 0;
+    c->first_decl = nw;
+    c->first_fn = nw;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        if (!len || i + len > nw) {
+            snprintf(info->reason, sizeof info->reason, "truncated_or_zero_inst");
+            return 0;
+        }
+        if (c->first_decl == nw && (clip_is_decl_sec(op) || op == CLIP_OP_FUNCTION)) c->first_decl = i;
+        if (op == CLIP_OP_FUNCTION) {
+            if (c->first_fn == nw) c->first_fn = i;
+            nfns++;
+        }
+        i += len;
+    }
+
+    c->def = calloc(bound, sizeof *c->def);
+    c->rtype = calloc(bound, 4);
+    c->cval = calloc(bound, 4);
+    c->is_const = calloc(bound, 1);
+    c->var_loc = malloc(bound * 4);
+    c->var_comp = malloc(bound * 4);
+    c->var_bi = malloc(bound * 4);
+    c->clip_ac = malloc(bound);
+    c->ac_reach = calloc(bound, 1);
+    if (nfns) c->fns = calloc(nfns, sizeof *c->fns);
+    if (!c->def || !c->rtype || !c->cval || !c->is_const || !c->var_loc || !c->var_comp ||
+        !c->var_bi || !c->clip_ac || !c->ac_reach || (nfns && !c->fns)) {
+        snprintf(info->reason, sizeof info->reason, "out_of_memory");
+        return 0;
+    }
+    for (uint32_t i = 0; i < bound; i++) {
+        c->var_loc[i] = -1; c->var_comp[i] = -1; c->var_bi[i] = -1; c->clip_ac[i] = -1;
+    }
+
+    // Pass 1: header, capabilities, entry points, execution modes, decorations, declarations, function bounds
+    uint32_t clip_st = 0, cull_st = 0;
+    uint32_t clip_bi_count = 0, cull_bi_count = 0;
+    size_t cur_fn_idx = (size_t)-1;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        if (i < c->first_fn) {
+            if (op == CLIP_OP_CAPABILITY && len >= 2) {
+                if (w[i + 1] == CLIP_CAP_CLIP_DISTANCE) info->has_clip_cap = 1;
+                else if (w[i + 1] == CLIP_CAP_CULL_DISTANCE) { info->has_cull_cap = 1; info->has_cull_use = 1; }
+            } else if (op == CLIP_OP_ENTRYPOINT && len >= 4) {
+                c->n_eps++;
+                if (c->n_eps == 1) { c->ep_at = i; info->exec_model = w[i + 1]; c->entry_fn = w[i + 2]; }
+                else info->has_unsupported_iface = 1;
+            } else if ((op == CLIP_OP_EXECMODE || op == CLIP_OP_EXECMODE_ID) && len >= 3) {
+                uint32_t xm = w[i + 2];
+                if (xm == CLIP_XM_EARLY_FRAGMENT_TESTS) info->has_early_z = 1;
+                else if (xm == CLIP_XM_DEPTH_REPLACING) info->has_frag_depth = 1;
+                else if (xm >= CLIP_XM_PIXEL_INTERLOCK_ORDERED && xm <= CLIP_XM_SHADING_RATE_INTERLOCK_UNORDERED) info->has_interlock = 1;
+            } else if (op == OpDecorate && len >= 4 && w[i + 1] < bound) {
+                uint32_t tid = w[i + 1], dec = w[i + 2], val = w[i + 3];
+                if (dec == CLIP_DEC_LOCATION) c->var_loc[tid] = (int32_t)val;
+                else if (dec == CLIP_DEC_COMPONENT) c->var_comp[tid] = (int32_t)val;
+                else if (dec == CLIP_DEC_BUILTIN) {
+                    c->var_bi[tid] = (int32_t)val;
+                    if (val == CLIP_BI_CLIP_DISTANCE) { info->has_clip_decl = 1; clip_bi_count++; }
+                    else if (val == CLIP_BI_CULL_DISTANCE) { info->has_cull_decl = 1; info->has_cull_use = 1; c->cull_var = tid; cull_bi_count++; }
+                    else if (val == CLIP_BI_FRAG_DEPTH) info->has_frag_depth = 1;
+                }
+            } else if (op == OpMemberDecorate && len >= 5 && w[i + 1] < bound) {
+                if (w[i + 3] == CLIP_DEC_BUILTIN) {
+                    uint32_t bi = w[i + 4];
+                    if (bi == CLIP_BI_CLIP_DISTANCE) {
+                        info->has_clip_decl = 1; clip_bi_count++;
+                        clip_st = w[i + 1]; c->clip_m = w[i + 2];
+                    } else if (bi == CLIP_BI_CULL_DISTANCE) {
+                        info->has_cull_decl = 1; cull_bi_count++;
+                        cull_st = w[i + 1]; c->cull_m = w[i + 2];
+                    }
+                }
+            } else if (op >= 19 && op <= 39 && len >= 2 && w[i + 1] < bound) {
+                c->def[w[i + 1]] = i;
+                if (op == CLIP_OP_TYPE_FLOAT && len >= 3 && w[i + 2] == 32u) c->f32_ty = w[i + 1];
+                else if (op == CLIP_OP_TYPE_BOOL) c->bool_ty = w[i + 1];
+            } else if (op == CLIP_OP_CONSTANT && len >= 4 && w[i + 2] < bound) {
+                c->def[w[i + 2]] = i; c->rtype[w[i + 2]] = w[i + 1]; c->cval[w[i + 2]] = w[i + 3]; c->is_const[w[i + 2]] = 1;
+            } else if (op == CLIP_OP_CONSTANT_NULL && len >= 3 && w[i + 2] < bound) {
+                c->def[w[i + 2]] = i; c->rtype[w[i + 2]] = w[i + 1]; c->is_const[w[i + 2]] = 2;
+            } else if (op == CLIP_OP_VARIABLE && len >= 4 && w[i + 2] < bound) {
+                c->def[w[i + 2]] = i; c->rtype[w[i + 2]] = w[i + 1];
+            }
+        } else {
+            if (op == CLIP_OP_FUNCTION && len >= 5 && c->nfns < nfns) {
+                cur_fn_idx = c->nfns++;
+                c->fns[cur_fn_idx].id = w[i + 2];
+                c->fns[cur_fn_idx].start_w = i;
+                c->fns[cur_fn_idx].end_w = nw;
+            } else if (op == CLIP_OP_FUNCTION_END && cur_fn_idx != (size_t)-1) {
+                c->fns[cur_fn_idx].end_w = i + len;
+                cur_fn_idx = (size_t)-1;
+            }
+        }
+        i += len;
+    }
+
+    if (c->n_eps == 0 || !c->entry_fn) {
+        snprintf(info->reason, sizeof info->reason, "no_entry_point");
+        return 0;
+    }
+
+    // Multiple BuiltIn ClipDistance / CullDistance declarations are unsupported in a single lowering pass
+    if (clip_bi_count > 1u) { info->has_unsupported_iface = 1; }
+    if (cull_bi_count > 1u && cull_st != clip_st) { info->has_cull_use = 1; }
+    c->st_id = clip_st;
+    if (cull_st && clip_st && cull_st != clip_st) {
+        // Unrelated struct declaring CullDistance
+        info->has_cull_use = 1;
+    }
+
+    // Pass 1b: find pointer types, zero float constant, per-vertex variable, standalone clip var, and interface location occupancy
+    uint32_t st_users = 0;
+    for (size_t i = c->first_decl; i < c->first_fn;) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        if (op == CLIP_OP_TYPE_POINTER && len >= 4) {
+            if (w[i + 2] == CLIP_SC_OUTPUT && c->f32_ty && w[i + 3] == c->f32_ty) c->out_f32_ptr = w[i + 1];
+            if (w[i + 2] == CLIP_SC_INPUT && c->f32_ty && w[i + 3] == c->f32_ty) c->in_f32_ptr = w[i + 1];
+            if (c->st_id && w[i + 2] == CLIP_SC_OUTPUT && w[i + 3] == c->st_id) c->pv_ptr = w[i + 1];
+            if (c->st_id && w[i + 2] != CLIP_SC_OUTPUT && w[i + 3] == c->st_id) st_users++;
+        } else if ((op == CLIP_OP_TYPE_ARRAY || op == CLIP_OP_TYPE_STRUCT) && c->st_id) {
+            for (uint32_t k = 2; k < len; k++) if (w[i + k] == c->st_id) st_users++;
+        } else if (op == CLIP_OP_CONSTANT && len == 4 && c->f32_ty && w[i + 1] == c->f32_ty && w[i + 3] == 0u) {
+            if (!c->zero_f32) c->zero_f32 = w[i + 2];
+        } else if (op == CLIP_OP_VARIABLE && len >= 4 && w[i + 2] < bound) {
+            uint32_t pt = w[i + 1], vid = w[i + 2], sc = w[i + 3];
+            if (c->pv_ptr && pt == c->pv_ptr && sc == CLIP_SC_OUTPUT) {
+                if (c->pv_var) st_users++;
+                c->pv_var = vid;
+                if (len >= 5) c->pv_has_init = 1;
+            }
+            if (c->var_bi[vid] == CLIP_BI_CLIP_DISTANCE) {
+                if (sc == CLIP_SC_OUTPUT) {
+                    c->clip_var = vid;
+                    if (len >= 5) c->pv_has_init = 1;
+                } else {
+                    info->has_clip_read = 1;
+                }
+            }
+            if (c->var_bi[vid] == CLIP_BI_CULL_DISTANCE) {
+                c->cull_var = vid;
+                info->has_cull_use = 1;
+            }
+            // Input struct containing BuiltIn ClipDistance / CullDistance (e.g. FS/GS input)
+            if (sc == CLIP_SC_INPUT && pt < bound && c->def[pt]) {
+                const uint32_t *pw = w + c->def[pt];
+                if ((pw[0] & 0xffffu) == CLIP_OP_TYPE_POINTER && (pw[0] >> 16) >= 4) {
+                    if (clip_st && pw[3] == clip_st) info->has_clip_read = 1;
+                    if (cull_st && pw[3] == cull_st) info->has_cull_use = 1;
+                }
+            }
+            if (sc == CLIP_SC_OUTPUT || sc == CLIP_SC_INPUT) {
+                clip_mark_io_var(c, vid, pt, sc, info);
+            }
+        }
+        i += len;
+    }
+    if (st_users > 0) c->st_shared = 1;
+
+    // Compute reachable functions from entry_fn via fixed-point over OpFunctionCall
+    for (size_t f = 0; f < c->nfns; f++) {
+        if (c->fns[f].id == c->entry_fn) c->fns[f].reachable = 1;
+    }
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (size_t f = 0; f < c->nfns; f++) {
+            if (!c->fns[f].reachable) continue;
+            for (size_t i = c->fns[f].start_w; i < c->fns[f].end_w;) {
+                uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+                if (op == CLIP_OP_FUNCTION_CALL && len >= 4) {
+                    uint32_t callee = w[i + 3];
+                    for (size_t g = 0; g < c->nfns; g++) {
+                        if (c->fns[g].id == callee && !c->fns[g].reachable) {
+                            c->fns[g].reachable = 1;
+                            changed = 1;
+                        }
+                    }
+                }
+                i += len;
+            }
+        }
+    }
+
+    // Pass 2: scan function bodies for Clip/Cull access chains, stores, reads, escapes, and FS semantics
+    for (size_t f = 0; f < c->nfns; f++) {
+        uint8_t reach = c->fns[f].reachable;
+        for (size_t i = c->fns[f].start_w; i < c->fns[f].end_w;) {
+            uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+            // Fragment semantic inspection (across all reachable functions)
+            if (reach && info->exec_model == CLIP_EM_FRAGMENT) {
+                if (op == CLIP_OP_BEGIN_INTERLOCK) info->has_interlock = 1;
+                if (op == CLIP_OP_CONTROL_BARRIER) info->has_control_barrier = 1;
+                if (op == CLIP_OP_IMAGE_WRITE || (op >= CLIP_OP_ATOMIC_LOAD && op <= CLIP_OP_ATOMIC_END)) info->has_fs_side_effects = 1;
+                if (op == CLIP_OP_STORE && len >= 3 && w[i + 1] < bound && c->def[w[i + 1]]) {
+                    const uint32_t *dw = w + c->def[w[i + 1]];
+                    if ((dw[0] & 0xffffu) == CLIP_OP_VARIABLE && (dw[0] >> 16) >= 4 && dw[3] == CLIP_SC_STORAGE_BUFFER) info->has_fs_side_effects = 1;
+                }
+                if (op == CLIP_OP_IMAGE_SAMPLE_IMPLICIT_LOD || op == CLIP_OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD ||
+                    op == CLIP_OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD || op == CLIP_OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD ||
+                    op == CLIP_OP_IMAGE_QUERY_LOD || (op >= CLIP_OP_DPDX && op <= CLIP_OP_FWIDTH_COARSE)) {
+                    info->has_derivatives = 1;
+                }
+                if (op >= CLIP_OP_GNU_FIRST && op <= CLIP_OP_GNU_LAST) info->has_subgroups = 1;
+            }
+
+            if ((op == CLIP_OP_ACCESS_CHAIN || op == CLIP_OP_INBOUNDS_ACCESS_CHAIN || op == CLIP_OP_PTR_ACCESS_CHAIN) && len >= 4) {
+                uint32_t res_ty = w[i + 1], res_id = w[i + 2], base = w[i + 3];
+                if (c->pv_var && base == c->pv_var) {
+                    if (op == CLIP_OP_PTR_ACCESS_CHAIN || len < 5) { c->bad_chain = 1; }
+                    else {
+                        uint32_t m_val = 0;
+                        if (!clip_is_int32_const(c, w[i + 4], &m_val)) {
+                            info->has_dynamic_idx = 1;
+                        } else if (c->clip_m != ~0u && m_val == c->clip_m) {
+                            if (!reach) c->unreachable_clip = 1;
+                            if (len != 6) { c->bad_chain = 1; }
+                            else {
+                                uint32_t p_val = 0;
+                                if (!clip_is_int32_const(c, w[i + 5], &p_val)) info->has_dynamic_idx = 1;
+                                else if (p_val >= 8u) c->clip_oob = 1;
+                                else if (res_id < bound) {
+                                    // Verify pointer points to float32
+                                    int ok_ty = 0;
+                                    if (res_ty < bound && c->def[res_ty]) {
+                                        const uint32_t *pw = w + c->def[res_ty];
+                                        if ((pw[0] & 0xffffu) == CLIP_OP_TYPE_POINTER && (pw[0] >> 16) >= 4 &&
+                                            pw[2] == CLIP_SC_OUTPUT && c->f32_ty && pw[3] == c->f32_ty) ok_ty = 1;
+                                    }
+                                    if (!ok_ty) c->bad_chain = 1;
+                                    else { c->clip_ac[res_id] = (int8_t)p_val; c->ac_reach[res_id] = reach; }
+                                }
+                            }
+                        } else if (c->cull_m != ~0u && m_val == c->cull_m) {
+                            info->has_cull_use = 1;
+                        }
+                    }
+                } else if (c->clip_var && base == c->clip_var) {
+                    if (!reach) c->unreachable_clip = 1;
+                    if (op == CLIP_OP_PTR_ACCESS_CHAIN || len != 5) { c->bad_chain = 1; }
+                    else {
+                        uint32_t p_val = 0;
+                        if (!clip_is_int32_const(c, w[i + 4], &p_val)) info->has_dynamic_idx = 1;
+                        else if (p_val >= 8u) c->clip_oob = 1;
+                        else if (res_id < bound) { c->clip_ac[res_id] = (int8_t)p_val; c->ac_reach[res_id] = reach; }
+                    }
+                } else if (c->cull_var && base == c->cull_var) {
+                    info->has_cull_use = 1;
+                }
+            }
+            i += len;
+        }
+    }
+
+    // Pass 3: classify every store and detect any read, copy, or pointer escape of Clip/Cull/PerVertex
+    for (size_t f = 0; f < c->nfns; f++) {
+        uint8_t reach = c->fns[f].reachable;
+        for (size_t i = c->fns[f].start_w; i < c->fns[f].end_w;) {
+            uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+            if (op == CLIP_OP_STORE && len >= 3) {
+                uint32_t ptr = w[i + 1], val = w[i + 2];
+                if (ptr < bound && c->clip_ac[ptr] >= 0) {
+                    uint32_t p = (uint32_t)c->clip_ac[ptr];
+                    if (!reach) c->unreachable_clip = 1;
+                    else {
+                        info->clip_written_mask |= (1u << p);
+                        if (!clip_is_f32_zero(c, val)) info->clip_active_mask |= (1u << p);
+                    }
+                } else if ((c->pv_var && ptr == c->pv_var) || (c->clip_var && ptr == c->clip_var)) {
+                    info->has_clip_read = 1;
+                } else if (c->cull_var && ptr == c->cull_var) {
+                    info->has_cull_use = 1;
+                }
+                if (val < bound && (c->clip_ac[val] >= 0 || (c->pv_var && val == c->pv_var) || (c->clip_var && val == c->clip_var))) {
+                    info->has_clip_read = 1;
+                }
+            } else if (op == CLIP_OP_ACCESS_CHAIN || op == CLIP_OP_INBOUNDS_ACCESS_CHAIN) {
+                // Only valid if base is pv_var/clip_var (already checked above); reject chaining off clip_ac
+                for (uint32_t k = 3; k < len; k++) {
+                    uint32_t id = w[i + k];
+                    if (id < bound && c->clip_ac[id] >= 0) info->has_clip_read = 1;
+                }
+            } else if (op != CLIP_OP_LINE && op != CLIP_OP_NO_LINE && op != CLIP_OP_NOP) {
+                for (uint32_t k = 1; k < len; k++) {
+                    if (op == OpExtInst && k == 4) continue;
+                    uint32_t id = w[i + k];
+                    if (id >= bound) continue;
+                    if (c->clip_ac[id] >= 0 || (c->pv_var && id == c->pv_var) || (c->clip_var && id == c->clip_var)) {
+                        info->has_clip_read = 1;
+                    }
+                    if (c->cull_var && id == c->cull_var) info->has_cull_use = 1;
+                }
+            }
+            i += len;
+        }
+    }
+
+    // Check gl_PerVertex struct trimming safety (trailing clip_m, plus dead unreferenced cull_m only)
+    if (c->st_id && c->def[c->st_id]) {
+        const uint32_t *sw = w + c->def[c->st_id];
+        uint32_t slen = sw[0] >> 16;
+        uint32_t nm = slen >= 2 ? slen - 2 : 0;
+        int drop_cull = (c->cull_m != ~0u && cull_st == c->st_id && !info->has_cull_cap && !info->has_cull_use);
+        uint32_t kept = 0, max_kept = 0, min_dropped = ~0u;
+        for (uint32_t m = 0; m < nm; m++) {
+            int drop = (m == c->clip_m) || (drop_cull && m == c->cull_m);
+            if (drop) { if (m < min_dropped) min_dropped = m; }
+            else { kept++; max_kept = m; }
+        }
+        if (kept == 0) c->empty_after_trim = 1;
+        else if (min_dropped != ~0u && max_kept > min_dropped) c->non_trailing = 1;
+    }
+
+    // Final classification (strictly fail-closed on any unsupported pattern)
+    if (info->exec_model == CLIP_EM_FRAGMENT) {
+        if (info->has_clip_cap || info->has_clip_decl || info->has_clip_read) {
+            info->status = VKA_SPV_CLIP_UNSUPPORTED;
+            snprintf(info->reason, sizeof info->reason, "fs_clip_distance");
+        } else if (info->has_cull_cap || info->has_cull_decl || info->has_cull_use) {
+            info->status = VKA_SPV_CLIP_UNSUPPORTED;
+            snprintf(info->reason, sizeof info->reason, "fs_cull_distance");
+        } else {
+            info->status = VKA_SPV_CLIP_NONE;
+        }
+        return 1;
+    }
+
+    if (info->exec_model != CLIP_EM_VERTEX) {
+        // GS / TCS / TES / Compute / Mesh: ignore dead unreferenced gl_PerVertex members without capability
+        if (info->has_clip_cap || info->has_cull_cap || info->clip_written_mask ||
+            info->has_clip_read || info->has_cull_use || info->has_dynamic_idx ||
+            c->clip_oob || c->bad_chain || c->unreachable_clip) {
+            info->status = VKA_SPV_CLIP_UNSUPPORTED;
+            snprintf(info->reason, sizeof info->reason, "unsupported_stage_clip");
+        } else {
+            info->status = VKA_SPV_CLIP_NONE;
+        }
+        return 1;
+    }
+
+    // Vertex shader classification
+    if (info->has_cull_cap || info->has_cull_use) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, info->has_cull_cap ? "cull_distance_cap" : "cull_distance_use");
+        return 1;
+    }
+    if (info->has_dynamic_idx) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, "dynamic_clip_index");
+        return 1;
+    }
+    if (info->has_clip_read) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, "clip_read_or_escape");
+        return 1;
+    }
+    if (c->clip_oob) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, "clip_plane_oob");
+        return 1;
+    }
+    if (c->bad_chain) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, "unsupported_clip_chain");
+        return 1;
+    }
+    if (c->unreachable_clip) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, "unreachable_clip_use");
+        return 1;
+    }
+    if (!info->clip_written_mask) {
+        // No ClipDistance stores at all: standard GLSL gl_PerVertex unused ClipDistance member is CLIP_NONE,
+        // unless OpCapability ClipDistance or a standalone ClipDistance variable was explicitly declared.
+        if (info->has_clip_cap) {
+            info->status = VKA_SPV_CLIP_UNSUPPORTED;
+            snprintf(info->reason, sizeof info->reason, "clip_cap_without_writes");
+        } else if (c->clip_var) {
+            info->status = VKA_SPV_CLIP_UNSUPPORTED;
+            snprintf(info->reason, sizeof info->reason, "standalone_clip_without_writes");
+        } else {
+            info->status = VKA_SPV_CLIP_NONE;
+        }
+        return 1;
+    }
+
+    // Live or constant-zero ClipDistance writes exist: check supported plane mask and structural lowering preconditions
+    uint32_t eff_mask = info->clip_active_mask;
+    if (!eff_mask) {
+        // Constant +0.0f stores only (e.g. M3a): still crashes stock Mali r49p1 if left as BuiltIn ClipDistance.
+        // Lower plane 0 so semantics remain exact without stripping clipping.
+        if (info->clip_written_mask & VKA_SPV_CLIP_SUPPORTED_PLANES) {
+            eff_mask = VKA_SPV_CLIP_SUPPORTED_PLANES;
+            info->clip_active_mask = eff_mask;
+        } else {
+            info->status = VKA_SPV_CLIP_UNSUPPORTED;
+            snprintf(info->reason, sizeof info->reason, "unsupported_zero_plane_mask");
+            return 1;
+        }
+    }
+    if (eff_mask & ~VKA_SPV_CLIP_SUPPORTED_PLANES) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, "unsupported_plane_mask_0x%x", eff_mask);
+        return 1;
+    }
+    if (info->has_unsupported_iface) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason, "unsupported_interface_layout");
+        return 1;
+    }
+    if (c->st_shared || c->non_trailing || c->empty_after_trim || c->pv_has_init || !c->f32_ty || (!c->pv_var && !c->clip_var)) {
+        info->status = VKA_SPV_CLIP_UNSUPPORTED;
+        snprintf(info->reason, sizeof info->reason,
+                 c->st_shared ? "shared_pervertex_struct" :
+                 c->non_trailing ? "non_trailing_clip_member" :
+                 c->empty_after_trim ? "empty_pervertex_after_trim" :
+                 c->pv_has_init ? "pervertex_initializer" :
+                 !c->f32_ty ? "missing_f32_type" : "missing_clip_variable");
+        return 1;
+    }
+
+    info->status = VKA_SPV_CLIP_SUPPORTED;
+    return 1;
+}
+
+vka_spv_clip_status vka_spv_clip_inspect(const uint32_t *w, size_t nw, vka_spv_clip_info *info) {
+    vka_spv_clip_info local;
+    vka_spv_clip_info *out = info ? info : &local;
+    clip_ctx_t c;
+    clip_analyze(w, nw, &c, out);
+    vka_spv_clip_status st = out->status;
+    clip_ctx_free(&c);
+    return st;
+}
+
+int vka_spv_clip_alloc_loc(const vka_spv_clip_info *vs_info, const vka_spv_clip_info *fs_info, uint32_t max_locs) {
+    if (!vs_info || vs_info->status == VKA_SPV_CLIP_ERROR || vs_info->has_unsupported_iface) return -1;
+    if (fs_info && (fs_info->status == VKA_SPV_CLIP_ERROR || fs_info->has_unsupported_iface)) return -1;
+    if (!max_locs) return -1;
+    if (max_locs > 64u) max_locs = 64u;
+    uint64_t occ = vs_info->out_loc_mask | (fs_info ? fs_info->in_loc_mask : 0ULL);
+    for (uint32_t loc = 0; loc < max_locs; loc++) {
+        if (!((occ >> loc) & 1ULL)) return (int)loc;
+    }
+    return -1;
+}
+
+uint32_t *vka_spv_clip_lower_vs(const uint32_t *w, size_t nw, uint32_t loc, uint32_t plane_mask, uint32_t *out_plane_mask, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { if (err && errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    clip_ctx_t c;
+    vka_spv_clip_info info;
+    vec_t o = {0};
+    if (out_nw) *out_nw = 0;
+    if (out_plane_mask) *out_plane_mask = 0;
+    if (err && errn) err[0] = 0;
+
+    if (!clip_analyze(w, nw, &c, &info)) FAIL("inspect failed: %s", info.reason);
+    if (info.status != VKA_SPV_CLIP_SUPPORTED) FAIL("unsupported VS clip: %s", info.reason[0] ? info.reason : "not_supported");
+
+    uint32_t mask = plane_mask ? plane_mask : info.clip_active_mask;
+    if (!mask || (mask & ~VKA_SPV_CLIP_SUPPORTED_PLANES) || (mask & info.clip_active_mask) != info.clip_active_mask) {
+        FAIL("unsupported plane mask 0x%x (active 0x%x)", mask, info.clip_active_mask);
+    }
+    if (loc >= 64u || ((info.out_loc_mask >> loc) & 1ULL)) {
+        FAIL("VS output location %u invalid or occupied", loc);
+    }
+
+    uint32_t nb = c.bound;
+    uint32_t out_ptr = c.out_f32_ptr;
+    int need_ptr = (out_ptr == 0);
+    if (need_ptr) out_ptr = nb++;
+
+    uint32_t pvar[4] = {0};
+    for (uint32_t p = 0; p < 4u; p++) {
+        if (mask & (1u << p)) pvar[p] = nb++;
+    }
+
+    int drop_cull_member = (c.st_id && c.cull_m != ~0u && !info.has_cull_cap && !info.has_cull_use);
+
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    int inserted_decs = 0, inserted_vars = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        const uint32_t *in = w + i;
+
+        if (!inserted_decs && i == c.first_decl) {
+            for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+                uint32_t dloc[4] = {4u << 16 | OpDecorate, pvar[p], CLIP_DEC_LOCATION, loc};
+                uint32_t dcmp[4] = {4u << 16 | OpDecorate, pvar[p], CLIP_DEC_COMPONENT, p};
+                if (!put_n(&o, dloc, 4) || !put_n(&o, dcmp, 4)) FAIL("out of memory");
+            }
+            inserted_decs = 1;
+        }
+        if (!inserted_vars && i == c.first_fn) {
+            if (need_ptr) {
+                uint32_t pt[4] = {4u << 16 | CLIP_OP_TYPE_POINTER, out_ptr, CLIP_SC_OUTPUT, c.f32_ty};
+                if (!put_n(&o, pt, 4)) FAIL("out of memory");
+            }
+            for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+                uint32_t vr[4] = {4u << 16 | CLIP_OP_VARIABLE, out_ptr, pvar[p], CLIP_SC_OUTPUT};
+                if (!put_n(&o, vr, 4)) FAIL("out of memory");
+            }
+            inserted_vars = 1;
+        }
+
+        // Remove OpCapability ClipDistance (CullDistance was already rejected above)
+        if (op == CLIP_OP_CAPABILITY && len >= 2 && in[1] == CLIP_CAP_CLIP_DISTANCE) { i += len; continue; }
+
+        // Update OpEntryPoint interface: drop standalone clip_var if any, append pvar[p]
+        if (i == c.ep_at && op == CLIP_OP_ENTRYPOINT) {
+            size_t j = 3;
+            while (j < len) {
+                uint32_t ch = in[j++];
+                if ((ch & 0xffu) == 0 || (ch & 0xff00u) == 0 || (ch & 0xff0000u) == 0 || (ch & 0xff000000u) == 0) break;
+            }
+            size_t start = o.n;
+            if (!put_n(&o, in, j)) FAIL("out of memory");
+            for (; j < len; j++) {
+                if (c.clip_var && in[j] == c.clip_var) continue;
+                if (!put(&o, in[j])) FAIL("out of memory");
+            }
+            for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+                if (!put(&o, pvar[p])) FAIL("out of memory");
+            }
+            o.w[start] = ((uint32_t)(o.n - start) << 16) | CLIP_OP_ENTRYPOINT;
+            i += len; continue;
+        }
+
+        // Drop MemberName / MemberDecorate on removed gl_PerVertex members
+        if ((op == OpMemberName || op == OpMemberDecorate) && len >= 3 && c.st_id && in[1] == c.st_id &&
+            (in[2] == c.clip_m || (drop_cull_member && in[2] == c.cull_m))) {
+            i += len; continue;
+        }
+        // Drop Name / Decorate targeting standalone clip_var or removed clip_ac IDs
+        if ((op == OpName || op == OpDecorate || op == OpDecorateId || op == OpDecorateString) && len >= 2 && in[1] < c.bound) {
+            if ((c.clip_var && in[1] == c.clip_var) || c.clip_ac[in[1]] >= 0) { i += len; continue; }
+        }
+        // Drop standalone clip_var declaration
+        if (op == CLIP_OP_VARIABLE && len >= 4 && c.clip_var && in[2] == c.clip_var) { i += len; continue; }
+
+        // Trim gl_PerVertex OpTypeStruct
+        if (op == CLIP_OP_TYPE_STRUCT && len >= 2 && c.st_id && in[1] == c.st_id) {
+            size_t start = o.n;
+            if (!put(&o, 0) || !put(&o, c.st_id)) FAIL("out of memory");
+            for (uint32_t m = 0; m + 2 < len; m++) {
+                if (m == c.clip_m || (drop_cull_member && m == c.cull_m)) continue;
+                if (!put(&o, in[2 + m])) FAIL("out of memory");
+            }
+            o.w[start] = ((uint32_t)(o.n - start) << 16) | CLIP_OP_TYPE_STRUCT;
+            i += len; continue;
+        }
+
+        // Drop old ClipDistance OpAccessChain
+        if ((op == CLIP_OP_ACCESS_CHAIN || op == CLIP_OP_INBOUNDS_ACCESS_CHAIN) && len >= 3 && in[2] < c.bound && c.clip_ac[in[2]] >= 0) {
+            i += len; continue;
+        }
+
+        // Redirect OpStore to active plane varying; drop provably dead +0.0f stores to inactive planes
+        if (op == CLIP_OP_STORE && len >= 3 && in[1] < c.bound && c.clip_ac[in[1]] >= 0) {
+            uint32_t p = (uint32_t)c.clip_ac[in[1]];
+            if (p < 4u && pvar[p]) {
+                if (!put(&o, in[0]) || !put(&o, pvar[p]) || !put_n(&o, in + 2, len - 2)) FAIL("out of memory");
+            }
+            i += len; continue;
+        }
+
+        if (!put_n(&o, in, len)) FAIL("out of memory");
+        i += len;
+    }
+
+    if (!inserted_decs || !inserted_vars) FAIL("internal section insertion error");
+    o.w[3] = nb;
+    if (out_plane_mask) *out_plane_mask = mask;
+    if (out_nw) *out_nw = o.n;
+    clip_ctx_free(&c);
+    return o.w;
+fail:
+    clip_ctx_free(&c);
+    free(o.w);
+    return NULL;
+#undef FAIL
+}
+
+uint32_t *vka_spv_clip_synth_fs(uint32_t loc, uint32_t plane_mask, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { if (err && errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    vec_t o = {0};
+    if (out_nw) *out_nw = 0;
+    if (err && errn) err[0] = 0;
+    if (loc >= 64u) FAIL("FS location %u out of range", loc);
+    if (!plane_mask || (plane_mask & ~VKA_SPV_CLIP_SUPPORTED_PLANES)) FAIL("unsupported plane mask 0x%x", plane_mask);
+
+    enum { ID_MAIN = 1, ID_VOID = 2, ID_FN_TY = 3, ID_F32 = 4, ID_BOOL = 5, ID_IN_F32_PTR = 6,
+           ID_ZERO = 7, ID_ENTRY = 8, ID_KILL = 9, ID_KEEP = 10 };
+    uint32_t nb = 11;
+    uint32_t pvar[4] = {0}, nplanes = 0;
+    for (uint32_t p = 0; p < 4u; p++) if (plane_mask & (1u << p)) { pvar[p] = nb++; nplanes++; }
+
+    // Header (SPIR-V 1.3; bound patched at end)
+    uint32_t hdr[5] = {0x07230203u, 0x00010300u, 0u, 0u, 0u};
+    if (!put_n(&o, hdr, 5)) FAIL("out of memory");
+
+    // Capability, MemoryModel, EntryPoint, ExecutionMode
+    uint32_t cap[2] = {2u << 16 | CLIP_OP_CAPABILITY, CLIP_CAP_SHADER};
+    uint32_t mm[3] = {3u << 16 | CLIP_OP_MEMORY_MODEL, 0u, 1u};
+    uint32_t ep_hdr[5] = {(5u + nplanes) << 16 | CLIP_OP_ENTRYPOINT, CLIP_EM_FRAGMENT, ID_MAIN, 0x6e69616du, 0u};
+    uint32_t xm[3] = {3u << 16 | CLIP_OP_EXECMODE, ID_MAIN, CLIP_XM_ORIGIN_UPPER_LEFT};
+    if (!put_n(&o, cap, 2) || !put_n(&o, mm, 3) || !put_n(&o, ep_hdr, 5)) FAIL("out of memory");
+    for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) if (!put(&o, pvar[p])) FAIL("out of memory");
+    if (!put_n(&o, xm, 3)) FAIL("out of memory");
+
+    // Annotations
+    for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+        uint32_t dloc[4] = {4u << 16 | OpDecorate, pvar[p], CLIP_DEC_LOCATION, loc};
+        uint32_t dcmp[4] = {4u << 16 | OpDecorate, pvar[p], CLIP_DEC_COMPONENT, p};
+        if (!put_n(&o, dloc, 4) || !put_n(&o, dcmp, 4)) FAIL("out of memory");
+    }
+
+    // Types, Constants, Global Input Variables
+    uint32_t decls[] = {
+        2u << 16 | CLIP_OP_TYPE_VOID, ID_VOID,
+        3u << 16 | CLIP_OP_TYPE_FUNCTION, ID_FN_TY, ID_VOID,
+        3u << 16 | CLIP_OP_TYPE_FLOAT, ID_F32, 32u,
+        2u << 16 | CLIP_OP_TYPE_BOOL, ID_BOOL,
+        4u << 16 | CLIP_OP_TYPE_POINTER, ID_IN_F32_PTR, CLIP_SC_INPUT, ID_F32,
+        4u << 16 | CLIP_OP_CONSTANT, ID_F32, ID_ZERO, 0u,
+    };
+    if (!put_n(&o, decls, sizeof decls / 4)) FAIL("out of memory");
+    for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+        uint32_t vr[4] = {4u << 16 | CLIP_OP_VARIABLE, ID_IN_F32_PTR, pvar[p], CLIP_SC_INPUT};
+        if (!put_n(&o, vr, 4)) FAIL("out of memory");
+    }
+
+    // Function main()
+    uint32_t fn_hdr[] = {
+        5u << 16 | CLIP_OP_FUNCTION, ID_VOID, ID_MAIN, 0u, ID_FN_TY,
+        2u << 16 | CLIP_OP_LABEL, ID_ENTRY,
+    };
+    if (!put_n(&o, fn_hdr, sizeof fn_hdr / 4)) FAIL("out of memory");
+
+    uint32_t rej = 0;
+    for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+        uint32_t val = nb++, lt = nb++;
+        uint32_t ld[4] = {4u << 16 | CLIP_OP_LOAD, ID_F32, val, pvar[p]};
+        uint32_t cmp[5] = {5u << 16 | CLIP_OP_F_UNORD_LESS_THAN, ID_BOOL, lt, val, ID_ZERO};
+        if (!put_n(&o, ld, 4) || !put_n(&o, cmp, 5)) FAIL("out of memory");
+        if (!rej) rej = lt;
+        else {
+            uint32_t or_id = nb++;
+            uint32_t lor[5] = {5u << 16 | CLIP_OP_LOGICAL_OR, ID_BOOL, or_id, rej, lt};
+            if (!put_n(&o, lor, 5)) FAIL("out of memory");
+            rej = or_id;
+        }
+    }
+
+    uint32_t tail[] = {
+        3u << 16 | CLIP_OP_SELECTION_MERGE, ID_KEEP, 0u,
+        4u << 16 | CLIP_OP_BRANCH_CONDITIONAL, rej, ID_KILL, ID_KEEP,
+        2u << 16 | CLIP_OP_LABEL, ID_KILL,
+        1u << 16 | CLIP_OP_KILL,
+        2u << 16 | CLIP_OP_LABEL, ID_KEEP,
+        1u << 16 | CLIP_OP_RETURN,
+        1u << 16 | CLIP_OP_FUNCTION_END,
+    };
+    if (!put_n(&o, tail, sizeof tail / 4)) FAIL("out of memory");
+
+    o.w[3] = nb;
+    if (out_nw) *out_nw = o.n;
+    return o.w;
+fail:
+    free(o.w);
+    return NULL;
+#undef FAIL
+}
+
+uint32_t *vka_spv_clip_inject_fs(const uint32_t *w, size_t nw, uint32_t loc, uint32_t plane_mask, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { if (err && errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    clip_ctx_t c;
+    vka_spv_clip_info info;
+    vec_t o = {0};
+    if (out_nw) *out_nw = 0;
+    if (err && errn) err[0] = 0;
+
+    if (!clip_analyze(w, nw, &c, &info)) FAIL("inspect failed: %s", info.reason);
+    if (info.exec_model != CLIP_EM_FRAGMENT) FAIL("not a fragment shader (model %u)", info.exec_model);
+    if (info.status != VKA_SPV_CLIP_NONE) FAIL("unsupported FS clip/cull: %s", info.reason);
+    if (info.has_early_z) FAIL("FS declares EarlyFragmentTests");
+    if (info.has_interlock) FAIL("FS uses fragment shader interlock");
+    if (info.has_control_barrier) FAIL("FS uses OpControlBarrier");
+    if (info.has_unsupported_iface) FAIL("FS has unsupported interface layout");
+    if (!plane_mask || (plane_mask & ~VKA_SPV_CLIP_SUPPORTED_PLANES)) FAIL("unsupported plane mask 0x%x", plane_mask);
+    if (loc >= 64u || ((info.in_loc_mask >> loc) & 1ULL)) FAIL("FS input location %u invalid or occupied", loc);
+
+    uint32_t nb = c.bound;
+    uint32_t f32_ty = c.f32_ty, bool_ty = c.bool_ty, in_ptr = c.in_f32_ptr, zero_id = c.zero_f32;
+    int need_f32 = !f32_ty, need_bool = !bool_ty, need_ptr = !in_ptr, need_zero = !zero_id;
+    if (need_f32) f32_ty = nb++;
+    if (need_bool) bool_ty = nb++;
+    if (need_ptr) in_ptr = nb++;
+    if (need_zero) zero_id = nb++;
+
+    uint32_t pvar[4] = {0};
+    for (uint32_t p = 0; p < 4u; p++) if (plane_mask & (1u << p)) pvar[p] = nb++;
+
+    uint32_t kill_lbl = nb++, keep_lbl = nb++;
+
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    int inserted_decs = 0, inserted_globals = 0, in_entry_fn = 0, saw_entry_lbl = 0, injected = 0;
+    uint32_t entry_lbl = 0;
+
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        const uint32_t *in = w + i;
+
+        if (!inserted_decs && i == c.first_decl) {
+            for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+                uint32_t dloc[4] = {4u << 16 | OpDecorate, pvar[p], CLIP_DEC_LOCATION, loc};
+                uint32_t dcmp[4] = {4u << 16 | OpDecorate, pvar[p], CLIP_DEC_COMPONENT, p};
+                if (!put_n(&o, dloc, 4) || !put_n(&o, dcmp, 4)) FAIL("out of memory");
+            }
+            inserted_decs = 1;
+        }
+        if (!inserted_globals && i == c.first_fn) {
+            if (need_f32) { uint32_t x[3] = {3u << 16 | CLIP_OP_TYPE_FLOAT, f32_ty, 32u}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }
+            if (need_bool) { uint32_t x[2] = {2u << 16 | CLIP_OP_TYPE_BOOL, bool_ty}; if (!put_n(&o, x, 2)) FAIL("out of memory"); }
+            if (need_ptr) { uint32_t x[4] = {4u << 16 | CLIP_OP_TYPE_POINTER, in_ptr, CLIP_SC_INPUT, f32_ty}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            if (need_zero) { uint32_t x[4] = {4u << 16 | CLIP_OP_CONSTANT, f32_ty, zero_id, 0u}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+                uint32_t vr[4] = {4u << 16 | CLIP_OP_VARIABLE, in_ptr, pvar[p], CLIP_SC_INPUT};
+                if (!put_n(&o, vr, 4)) FAIL("out of memory");
+            }
+            inserted_globals = 1;
+        }
+
+        if (i == c.ep_at && op == CLIP_OP_ENTRYPOINT) {
+            size_t start = o.n;
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+                if (!put(&o, pvar[p])) FAIL("out of memory");
+            }
+            o.w[start] = ((uint32_t)(o.n - start) << 16) | CLIP_OP_ENTRYPOINT;
+            i += len; continue;
+        }
+
+        if (op == CLIP_OP_FUNCTION && len >= 5 && in[2] == c.entry_fn) {
+            in_entry_fn = 1;
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            i += len; continue;
+        }
+        if (in_entry_fn && op == CLIP_OP_FUNCTION_END) {
+            in_entry_fn = 0;
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            i += len; continue;
+        }
+        if (in_entry_fn && !saw_entry_lbl && op == CLIP_OP_LABEL && len >= 2) {
+            saw_entry_lbl = 1;
+            entry_lbl = in[1];
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            i += len; continue;
+        }
+        if (in_entry_fn && saw_entry_lbl && !injected) {
+            // Keep Function-scope OpVariables (and any interleaved OpLine/OpNoLine/OpNop) in the entry block
+            if ((op == CLIP_OP_VARIABLE && len >= 4 && in[3] == CLIP_SC_FUNCTION) ||
+                op == CLIP_OP_LINE || op == CLIP_OP_NO_LINE || op == CLIP_OP_NOP) {
+                if (!put_n(&o, in, len)) FAIL("out of memory");
+                i += len; continue;
+            }
+            // Inject prologue discard right before the first executable instruction of main()
+            uint32_t rej = 0;
+            for (uint32_t p = 0; p < 4u; p++) if (pvar[p]) {
+                uint32_t val = nb++, lt = nb++;
+                uint32_t ld[4] = {4u << 16 | CLIP_OP_LOAD, f32_ty, val, pvar[p]};
+                uint32_t cmp[5] = {5u << 16 | CLIP_OP_F_UNORD_LESS_THAN, bool_ty, lt, val, zero_id};
+                if (!put_n(&o, ld, 4) || !put_n(&o, cmp, 5)) FAIL("out of memory");
+                if (!rej) rej = lt;
+                else {
+                    uint32_t or_id = nb++;
+                    uint32_t lor[5] = {5u << 16 | CLIP_OP_LOGICAL_OR, bool_ty, or_id, rej, lt};
+                    if (!put_n(&o, lor, 5)) FAIL("out of memory");
+                    rej = or_id;
+                }
+            }
+            uint32_t br[] = {
+                3u << 16 | CLIP_OP_SELECTION_MERGE, keep_lbl, 0u,
+                4u << 16 | CLIP_OP_BRANCH_CONDITIONAL, rej, kill_lbl, keep_lbl,
+                2u << 16 | CLIP_OP_LABEL, kill_lbl,
+                1u << 16 | CLIP_OP_KILL,
+                2u << 16 | CLIP_OP_LABEL, keep_lbl,
+            };
+            if (!put_n(&o, br, sizeof br / 4)) FAIL("out of memory");
+            injected = 1;
+        }
+
+        // Preserve SSA validity: any OpPhi in entry_fn referencing entry_lbl as predecessor now comes from keep_lbl
+        if (in_entry_fn && injected && op == CLIP_OP_PHI && len >= 5 && entry_lbl) {
+            size_t start = o.n;
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            for (uint32_t k = 4; k < len; k += 2) {
+                if (o.w[start + k] == entry_lbl) o.w[start + k] = keep_lbl;
+            }
+            i += len; continue;
+        }
+
+        if (!put_n(&o, in, len)) FAIL("out of memory");
+        i += len;
+    }
+
+    if (!inserted_decs || !inserted_globals || !injected) FAIL("failed to inject FS clip prologue");
+    o.w[3] = nb;
+    if (out_nw) *out_nw = o.n;
+    clip_ctx_free(&c);
+    return o.w;
+fail:
+    clip_ctx_free(&c);
+    free(o.w);
+    return NULL;
+#undef FAIL
+}
