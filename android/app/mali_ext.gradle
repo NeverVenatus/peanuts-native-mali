@@ -1,0 +1,50 @@
+// [MALI-EXT] Mali fork (Thin Fork): everything the fork needs from Gradle lives here, applied by one line at the end of build.gradle.
+//  - applicationId: dev.nxnative.peanutmali.<nxAppId> (or -PnxFullPackageId=...), so an install over the phone's current one keeps its saves and packs
+//  - versionName <upstream>-mali.<rev> (UPSTREAM_VERSION + MALI_REVISION / -PnxMaliRev), versionCode from the same numbers, unless -PnxVersion / -PnxVersionCode say otherwise
+//  - BuildConfig.MALI_UPDATE_REPO ("owner/repo" of the GitHub releases MaliUpdater reads; -PnxMaliUpdateRepo, env MALI_UPDATE_REPO, else the origin remote; empty disables it)
+//  - the fork's Java sources (android/app/src/mali_ext/java: package dev.nxnative.android, as the package-private launcher classes they hook into need)
+// No keys, tokens or local paths are written here.
+
+def maliRepo = file('../..')
+def maliProp = { String k, String d -> providers.gradleProperty(k).getOrElse(d) }
+def maliApp = maliProp('nxApp', '')
+def maliAppId = maliProp('nxAppId', maliApp)
+
+// ---- version: <upstream>-mali.<rev> ----
+def maliUpstreamTag = new File(maliRepo, 'UPSTREAM_VERSION').with { it.isFile() ? it.getText('UTF-8').trim() : '' }
+def maliUpstream = (maliUpstreamTag =~ /^v?(\d+\.\d+\.\d+)/).with { it.find() ? it.group(1) : '0.0.0' }
+def maliRev = maliProp('nxMaliRev', new File(maliRepo, 'MALI_REVISION').with { it.isFile() ? it.getText('UTF-8').trim() : '1' })
+if (!(maliRev ==~ /\d{1,2}/)) throw new GradleException("MALI_REVISION / -PnxMaliRev must be 1 or 2 digits, not $maliRev")
+def maliVersionName = "${maliUpstream}-mali.${maliRev}".toString()
+def maliVersionCode = { ->
+    def m = maliUpstream =~ /^(\d+)\.(\d+)\.(\d+)$/
+    // +100000000: above every version code the fork's own earlier builds could carry (their 0.x numbers stayed under 10000000), so the new app installs over the phone's current
+    // one (a lower code is refused as a downgrade, and the only way out would be to uninstall, saves and packs with it); X up to 200 still fits an int
+    m.matches() ? (100000000L + (m.group(1) as long) * 10000000 + (m.group(2) as long) * 100000 + (m.group(3) as long) * 100 + (maliRev as long)) as int : 1
+}()
+
+// ---- updater repository ----
+def maliUpdateRepo = maliProp('nxMaliUpdateRepo', System.getenv('MALI_UPDATE_REPO') ?: '')
+if (!maliUpdateRepo) {
+    try {
+        def p = new ProcessBuilder('git', 'remote', 'get-url', 'origin').directory(maliRepo).redirectErrorStream(true).start()
+        def url = p.inputStream.getText('UTF-8').trim(); p.waitFor()
+        def m = url =~ /github\.com[\/:]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/
+        if (p.exitValue() == 0 && m.find()) maliUpdateRepo = m.group(1)
+    } catch (Exception e) { /* no git, or no origin: the updater stays off */ }
+}
+if (maliUpdateRepo && !(maliUpdateRepo ==~ /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) throw new GradleException("nxMaliUpdateRepo must be owner/repo, not $maliUpdateRepo")
+
+android {
+    defaultConfig {
+        def pkg = maliProp('nxFullPackageId', '')
+        applicationId pkg ? pkg : (maliAppId ? "dev.nxnative.peanutmali.${maliAppId}".toString() : 'dev.nxnative.peanutmali.gpt')
+        resValue 'string', 'app_name', maliProp('nxLabel', 'MaliPeanutGPT')
+        if (!providers.gradleProperty('nxVersion').isPresent()) versionName maliVersionName
+        if (!providers.gradleProperty('nxVersionCode').isPresent() && !providers.gradleProperty('nxVersion').isPresent()) versionCode maliVersionCode
+        buildConfigField 'String', 'MALI_UPDATE_REPO', "\"${maliUpdateRepo}\""
+    }
+    sourceSets {
+        main { java.srcDir 'src/mali_ext/java' }
+    }
+}

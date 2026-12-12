@@ -232,7 +232,7 @@ def fpsLockerOf = { String game ->
 def fpsLockOf = { String game ->
     def kinds = ['fps_f32', 'vsyncs_i32', 'ms_f32', 'fps_i32', 'ticks_u32', 'secs_f32', 'mode_u32', 'fps_f64', 'min_vsyncs_i32', 'extra_vsyncs_u8', 'interval_i32', 'interval_mode_u32']
     tsvRows(game, 'fps_lock').collect { c ->
-        if (c.size() != 7 || !(c[1] ==~ /[0-9a-f]{32}/) || !(c[2] in kinds) || !(c[3] ==~ /@0x[0-9a-f]+|0x[0-9a-f]+(\/0x[0-9a-f]+){1,4}/) || !(c[4] in ['1', '2'])
+        if (c.size() != 7 || !(c[1] ==~ /[0-9a-f]{16,32}/) /* [MALI-EXT] 16 digits: a build known only by its first 16 (DDDA 1.0.1) */ || !(c[2] in kinds) || !(c[3] ==~ /@0x[0-9a-f]+|0x[0-9a-f]+(\/0x[0-9a-f]+){1,4}/) || !(c[4] in ['1', '2'])
                 || !(c[5] ==~ /[0-9]{1,10}/) || !(c[6] ==~ /[A-Za-z0-9 ._\/()'+:-]{1,47}/))
             throw new GradleException("$game: invalid fps_lock row")
         c[1..6].join(',')
@@ -976,3 +976,5 @@ if (nxGenericHost) {
     }
     // PEANUTS end
 }
+// [MALI-EXT] Mali fork: applicationId, version name/code, BuildConfig.MALI_UPDATE_REPO and the fork's Java source dir (android/app/mali_ext.gradle)
+apply from: 'mali_ext.gradle'
