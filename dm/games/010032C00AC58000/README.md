@@ -49,3 +49,5 @@ Frame cap and screen (static analysis of 1.0.0, not yet confirmed on a device): 
 ## Phone layout
 
 Logs: `…/files/logs/<titleId>-*.log` (Share log works without ADB).
+
+<!-- temporary -->
