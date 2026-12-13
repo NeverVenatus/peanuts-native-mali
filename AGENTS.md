@@ -94,8 +94,8 @@ upstream edit rows are needed for new changes. Leave the `PEANUTS` comments alre
 - Small, single-concern, independently verifiable. A large speculative change is hard to review.
 - Commit message states the symptom, the cause, the fix, and what was checked on-device — cite the evidence (log
   line, crash address + symbol, frame-rate number, screenshot filename), don't just assert it works.
-- Commit and push only when explicitly asked. `origin` is a local bare repo; the GitHub repository is private and
-  only the owner pushes to it.
+- Commit and push only when explicitly asked. `origin` is the public GitHub repository
+  `NeverVenatus/peanuts-native-mali` (public so MaliUpdater reads its Releases without a token): only the owner pushes.
 - **No AI attribution:** never add a `Co-Authored-By`, `Signed-off-by`, `Assisted-by` or "Generated with" line naming
   an AI tool or vendor, and never commit as an AI identity. The commit author is the owner's identity only.
 - **No private data:** no LAN or adb addresses, home or mount paths, work-folder paths, or personal e-mails in any

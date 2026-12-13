@@ -39,17 +39,17 @@ jobs:
       KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
       KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -82,14 +82,11 @@ jobs:
             echo "mode=debug" >> "$GITHUB_OUTPUT"
           fi
 
-      # Gradle dependencies: a cache, so most runs download nothing (Maven Central answers 429 when a runner asks for too much)
-      - uses: actions/cache@v4
+      # Gradle user home cache (dependencies, wrapper): runs on the default branch write it, every other branch reads it, so a run downloads almost nothing
+      # (Maven Central answers 429 to runners that ask for everything at once). The build itself is the ./gradlew call below.
+      - uses: gradle/actions/setup-gradle@v6
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle', 'android/**/gradle-wrapper.properties') }}
-          restore-keys: gradle-${{ runner.os }}-
+          cache-read-only: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Build the APK (ARM64 native + launcher)
         working-directory: android/app
@@ -104,11 +101,12 @@ jobs:
             ARGS=("${COMMON[@]}" assembleDebug)
             echo "APK_PATH=android/app/build/outputs/apk/debug/nxnative-debug.apk" >> "$GITHUB_ENV"
           fi
-          # a dependency download can fail for a moment (HTTP 429 from the repositories): try three times, a minute apart
+          # a dependency download can fail for a moment (HTTP 429 from the repositories): three tries, waiting longer each time
           for attempt in 1 2 3; do
             if ./gradlew "${ARGS[@]}"; then exit 0; fi
-            echo "::warning::Gradle attempt $attempt failed; retrying in 60 s"
-            sleep 60
+            [ "$attempt" -lt 3 ] || break
+            echo "::warning::Gradle attempt $attempt failed; retrying in $((attempt * 90)) s"
+            sleep $((attempt * 90))
           done
           exit 1
 
@@ -131,7 +129,7 @@ jobs:
             echo '```'; cat out/SHA256SUMS.txt; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mali-apk
           path: out/*
