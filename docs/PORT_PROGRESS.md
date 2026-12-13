@@ -1,6 +1,6 @@
 # PORT_PROGRESS — Dragon's Dogma: Dark Arisen → Android (Mali-G720)
 
-Base: `Elphari97/peanuts-native-mali` (MaliPeanutGPT)  
+Repositorio: `NeverVenatus/peanuts-native-mali` (MaliPeanutGPT, público: MaliUpdater lee sus Releases sin token; `Elphari97/...` queda como referencia, remoto `elphari`)  
 Rama: `feat/base-0.2.1-mali` (Thin Fork sobre upstream `v0.2.1-1`; respaldo: `feat/ddda-mali-g720` @ `2046437`)  
 Ruta: `C:\ddda-port\peanuts-native-mali`  
 Assets: `C:\ddda-assets\` (fuera de Git)
