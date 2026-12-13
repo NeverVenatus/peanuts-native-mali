@@ -82,19 +82,35 @@ jobs:
             echo "mode=debug" >> "$GITHUB_OUTPUT"
           fi
 
+      # Gradle dependencies: a cache, so most runs download nothing (Maven Central answers 429 when a runner asks for too much)
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle', 'android/**/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
       - name: Build the APK (ARM64 native + launcher)
         working-directory: android/app
         run: |
-          set -euo pipefail
+          set -uo pipefail
           chmod +x gradlew
           COMMON=(-PnxApp=peanuts -PnxAppId=ddda -PnxGenericHost=false -PnxDevSingleGame=true "-PnxGames=$GAME_ID" -PnxPackEngine=fake "-PnxMaliUpdateRepo=${{ github.repository }}" --console=plain --no-daemon)
           if [ "${{ steps.key.outputs.mode }}" = "release" ]; then
-            ./gradlew -PnxRelease=true "${COMMON[@]}" assembleRelease
+            ARGS=(-PnxRelease=true "${COMMON[@]}" assembleRelease)
             echo "APK_PATH=android/app/build/outputs/apk/release/nxnative-release.apk" >> "$GITHUB_ENV"
           else
-            ./gradlew "${COMMON[@]}" assembleDebug
+            ARGS=("${COMMON[@]}" assembleDebug)
             echo "APK_PATH=android/app/build/outputs/apk/debug/nxnative-debug.apk" >> "$GITHUB_ENV"
           fi
+          # a dependency download can fail for a moment (HTTP 429 from the repositories): try three times, a minute apart
+          for attempt in 1 2 3; do
+            if ./gradlew "${ARGS[@]}"; then exit 0; fi
+            echo "::warning::Gradle attempt $attempt failed; retrying in 60 s"
+            sleep 60
+          done
+          exit 1
 
       - name: Name the APK and write SHA256SUMS.txt
         run: python scripts/ci_package_release.py "$APK_PATH" out
