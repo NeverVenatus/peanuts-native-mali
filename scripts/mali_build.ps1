@@ -22,7 +22,7 @@ param(
     [switch]$SingleGameDev,
     [switch]$Online,
     [string]$Tag = 'm8b-0b3r-full',
-    [string]$JavaHome = 'C:\Users\lydan\.jdks\ms-17.0.21.0.2'
+    [string]$JavaHome = $env:JAVA_HOME   # a JDK 17 folder (<jdk 17 dir>)
 )
 
 $ErrorActionPreference = 'Stop'

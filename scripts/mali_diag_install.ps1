@@ -10,12 +10,13 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
-$Aapt2 = "C:\Users\lydan\AppData\Local\Android\Sdk\build-tools\36.0.0\aapt2.exe"
-$ApkSigner = "C:\Users\lydan\AppData\Local\Android\Sdk\build-tools\36.0.0\apksigner.bat"
-$Adb = "C:\Users\lydan\AppData\Local\Android\Sdk\platform-tools\adb.exe"
+$Sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }   # <sdk dir>
+$Aapt2 = Join-Path $Sdk "build-tools\36.0.0\aapt2.exe"
+$ApkSigner = Join-Path $Sdk "build-tools\36.0.0\apksigner.bat"
+$Adb = Join-Path $Sdk "platform-tools\adb.exe"
 $ApkPath = Join-Path $RepoRoot "android\app\build\outputs\apk\debug\nxnative-debug.apk"
 
-$env:JAVA_HOME = "C:\Users\lydan\.jdks\ms-17.0.21.0.2"
+if (-not $env:JAVA_HOME) { throw "set JAVA_HOME to a JDK 17 folder first" }
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 
 if (-not $SkipBuild) {
