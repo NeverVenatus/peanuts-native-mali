@@ -93,7 +93,7 @@ jobs:
         run: |
           set -uo pipefail
           chmod +x gradlew
-          COMMON=(-PnxApp=peanuts -PnxAppId=ddda -PnxGenericHost=false -PnxDevSingleGame=true "-PnxGames=$GAME_ID" -PnxPackEngine=fake "-PnxMaliUpdateRepo=${{ github.repository }}" --console=plain --no-daemon)
+          COMMON=(-PnxApp=peanuts -PnxAppId=ddda -PnxGenericHost=false -PnxDevSingleGame=true "-PnxGames=$GAME_ID" -PnxPackEngine=fake "-PnxMaliUpdateRepo=${{ github.repository }}" --console=plain --no-daemon -I "$GITHUB_WORKSPACE/.github/gradle/maven-mirror.init.gradle")   # the init script reads Maven Central through Google's mirror (HTTP 429 from Central on shared runners)
           if [ "${{ steps.key.outputs.mode }}" = "release" ]; then
             ARGS=(-PnxRelease=true "${COMMON[@]}" assembleRelease)
             echo "APK_PATH=android/app/build/outputs/apk/release/nxnative-release.apk" >> "$GITHUB_ENV"

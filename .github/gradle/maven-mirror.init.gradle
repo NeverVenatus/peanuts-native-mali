@@ -1,0 +1,18 @@
+// CI only (passed with -I by .github/workflows/mali-build-apk.yml): Maven Central answers HTTP 429 to GitHub's shared runner addresses, so the repositories of
+// settings.gradle (plugin resolution and dependency resolution) read Maven Central through Google's public mirror instead. Same artifacts, same checksums;
+// google() and the plugin portal stay as they are, after it in the list.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def central = ['repo.maven.apache.org', 'repo1.maven.org']
+
+def swap = { repos ->
+    repos.all { repo ->
+        if (repo instanceof MavenArtifactRepository && repo.url.host in central) {
+            repo.url = mirror
+        }
+    }
+}
+
+settingsEvaluated { settings ->
+    swap(settings.pluginManagement.repositories)
+    swap(settings.dependencyResolutionManagement.repositories)
+}
